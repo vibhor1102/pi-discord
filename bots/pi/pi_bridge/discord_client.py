@@ -1,12 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import re
 from typing import Any
 
 import discord
+from discord.http import Route
 
+from .attachments import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    McpToolResult,
+    open_attachment_content,
+    serialize_attachment,
+    serialize_attachment_dict,
+)
 from .config import PiBridgeConfig
 from .mcp_server import PiMcpServer, ToolDefinition, ToolPermissionError
 from .storage import (
@@ -116,9 +125,32 @@ def _parse_snowflake(raw: Any, field_name: str) -> int:
     raise ValueError(f"{field_name} must be a valid Discord snowflake ID.")
 
 
+_MESSAGE_LINK_RE = re.compile(
+    r"^https://(?:ptb\.|canary\.)?discord\.com/channels/(@me|\d+)/(\d+)/(\d+)/?$",
+    re.IGNORECASE,
+)
+VALID_SEARCH_HAS = frozenset({"link", "embed", "file", "video", "image", "sound", "sticker", "poll"})
+MAX_SEARCH_LIMIT = 25
+MAX_SEARCH_OFFSET = 9975
+MAX_TIMEOUT_MINUTES = 28 * 24 * 60  # 40320 minutes (28 days)
+
+
+def _parse_message_link(raw: Any) -> tuple[int | None, int, int]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("message_link must be a non-empty Discord message URL.")
+    match = _MESSAGE_LINK_RE.match(raw.strip())
+    if match is None:
+        raise ValueError("message_link must match https://discord.com/channels/<guild_id|@me>/<channel_id>/<message_id>.")
+    guild_raw, chan_raw, msg_raw = match.groups()
+    guild_id = None if guild_raw == "@me" else int(guild_raw)
+    return guild_id, int(chan_raw), int(msg_raw)
+
+
 def _serialize_message(msg: discord.Message) -> dict[str, Any]:
     guild_id = str(msg.guild.id) if msg.guild is not None else None
     reply_id = str(msg.reference.message_id) if msg.reference and msg.reference.message_id else None
+    raw_atts = list(getattr(msg, "attachments", None) or [])
+    atts = [serialize_attachment(att) for att in raw_atts[:MAX_ATTACHMENTS_PER_MESSAGE]]
     return {
         "message_id": str(msg.id),
         "channel_id": str(msg.channel.id),
@@ -129,7 +161,8 @@ def _serialize_message(msg: discord.Message) -> dict[str, Any]:
         "created_at": msg.created_at.isoformat() if msg.created_at else None,
         "reply_to_message_id": reply_id,
         "content_untrusted": msg.content or "",
-        "attachment_count": len(msg.attachments),
+        "attachment_count": len(raw_atts),
+        "attachments": atts,
         "jump_url": msg.jump_url,
     }
 
@@ -141,6 +174,7 @@ class PiDiscordBot(discord.Client):
         super().__init__(intents=build_pi_intents())
         self.config = config
         self.mcp_server = mcp_server
+        self._dm_channels_by_user: dict[int, int] = {}
         self._register_tools()
 
     def _is_guild_allowed(self, guild_id: int) -> bool:
@@ -282,16 +316,17 @@ class PiDiscordBot(discord.Client):
         self.mcp_server.register_tool(
             ToolDefinition(
                 name="discord_get_messages",
-                description="Read bounded message history from an allowed channel with cursor pagination.",
+                description="Read bounded message history from an allowed channel (or around a message_link) with cursor pagination.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "channel_id": {"type": "string"},
+                        "message_link": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HISTORY_LIMIT},
                         "before": {"type": "string"},
                         "after": {"type": "string"},
+                        "around": {"type": "string"},
                     },
-                    "required": ["channel_id"],
                     "additionalProperties": False,
                 },
                 read_only=True,
@@ -301,19 +336,108 @@ class PiDiscordBot(discord.Client):
         self.mcp_server.register_tool(
             ToolDefinition(
                 name="discord_get_message",
-                description="Fetch a single message by ID from an allowed channel.",
+                description="Fetch a single message by channel_id+message_id or message_link.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "channel_id": {"type": "string"},
                         "message_id": {"type": "string"},
+                        "message_link": {"type": "string"},
                     },
-                    "required": ["channel_id", "message_id"],
                     "additionalProperties": False,
                 },
                 read_only=True,
             ),
             self.tool_get_message,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_get_dm_messages",
+                description="Read bounded 1:1 DM history for a chat Pi Bot participates in (by dm_channel_id, message_link, or previously observed user_id; no group DMs).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "dm_channel_id": {"type": "string"},
+                        "user_id": {"type": "string"},
+                        "message_link": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HISTORY_LIMIT},
+                        "before": {"type": "string"},
+                        "after": {"type": "string"},
+                        "around": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+                read_only=True,
+            ),
+            self.tool_get_dm_messages,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_open_attachment",
+                description="Fetch and inspect an explicit message attachment on demand from Discord CDN (images as MCP image content, bounded text and text PDFs, metadata only for video/scanned PDF/oversized).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "channel_id": {"type": "string"},
+                        "message_id": {"type": "string"},
+                        "message_link": {"type": "string"},
+                        "attachment_id": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+                read_only=True,
+            ),
+            self.tool_open_attachment,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_search_messages",
+                description="Search indexed messages in a Discord server using Discord's native Guild Message Search API (filtered by bot permissions, non-NSFW, max 25 per page).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "guild_id": {"type": "string"},
+                        "content": {"type": "string"},
+                        "author_id": {"type": ["string", "array"], "items": {"type": "string"}},
+                        "channel_id": {"type": ["string", "array"], "items": {"type": "string"}},
+                        "has": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": ["link", "embed", "file", "video", "image", "sound", "sticker", "poll"],
+                            },
+                        },
+                        "min_date": {"type": "string"},
+                        "max_date": {"type": "string"},
+                        "sort_by": {"type": "string", "enum": ["timestamp", "relevance"]},
+                        "sort_order": {"type": "string", "enum": ["desc", "asc"]},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SEARCH_LIMIT},
+                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_OFFSET},
+                    },
+                    "required": ["guild_id"],
+                    "additionalProperties": False,
+                },
+                read_only=True,
+            ),
+            self.tool_search_messages,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_find_member",
+                description="Search guild members by username/nickname prefix via Discord REST API (max 10 results).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "guild_id": {"type": "string"},
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                    },
+                    "required": ["guild_id", "query"],
+                    "additionalProperties": False,
+                },
+                read_only=True,
+            ),
+            self.tool_find_member,
         )
         self.mcp_server.register_tool(
             ToolDefinition(
@@ -640,6 +764,27 @@ class PiDiscordBot(discord.Client):
             ),
             self.tool_set_debounce_config,
         )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_moderate_member",
+                description="Moderate a single guild member (kick, ban with 0 message deletion, timeout, or remove_timeout) using native Discord permissions and hierarchy.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "guild_id": {"type": "string"},
+                        "user_id": {"type": "string"},
+                        "action": {"type": "string", "enum": ["kick", "ban", "timeout", "remove_timeout"]},
+                        "duration_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MINUTES},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["guild_id", "user_id", "action"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+                destructive=True,
+            ),
+            self.tool_moderate_member,
+        )
 
     async def tool_list_guilds(self, _args: dict[str, Any]) -> dict[str, Any]:
         guilds = [
@@ -670,14 +815,13 @@ class PiDiscordBot(discord.Client):
         ]
         return {"guild_id": str(guild.id), "channels": channels}
 
-    async def tool_get_messages(self, args: dict[str, Any]) -> dict[str, Any]:
-        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
-        channel = await self._get_allowed_channel(channel_id, require_read=True)
-        if not isinstance(channel, discord.abc.Messageable):
-            raise ValueError(f"Channel {channel_id} is not messageable.")
-
+    async def _read_history_page(
+        self,
+        channel: discord.abc.Messageable,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
         raw_limit = args.get("limit", 20)
-        if not isinstance(raw_limit, int) or not (1 <= raw_limit <= MAX_HISTORY_LIMIT):
+        if not isinstance(raw_limit, int) or isinstance(raw_limit, bool) or not (1 <= raw_limit <= MAX_HISTORY_LIMIT):
             raise ValueError(f"limit must be an integer between 1 and {MAX_HISTORY_LIMIT}.")
 
         before_obj = (
@@ -690,23 +834,55 @@ class PiDiscordBot(discord.Client):
             if "after" in args and args["after"] is not None
             else None
         )
-        if before_obj is not None and after_obj is not None:
-            raise ValueError("Specify at most one of 'before' or 'after'.")
+        around_obj = (
+            discord.Object(id=_parse_snowflake(args["around"], "around"))
+            if "around" in args and args["around"] is not None
+            else None
+        )
+        if sum(obj is not None for obj in (before_obj, after_obj, around_obj)) > 1:
+            raise ValueError("Specify at most one of 'before', 'after', or 'around'.")
 
         messages: list[dict[str, Any]] = []
-        async for msg in channel.history(limit=raw_limit, before=before_obj, after=after_obj):
+        async for msg in channel.history(
+            limit=raw_limit,
+            before=before_obj,
+            after=after_obj,
+            around=around_obj,
+        ):
             messages.append(_serialize_message(msg))
 
         return {
-            "channel_id": str(channel_id),
+            "channel_id": str(getattr(channel, "id", "")),
             "messages": messages,
             "next_before": messages[-1]["message_id"] if messages else None,
             "next_after": messages[0]["message_id"] if messages else None,
         }
 
+    async def tool_get_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        history_args = dict(args)
+        if "message_link" in args and args["message_link"] is not None:
+            link_gid, link_cid, link_mid = _parse_message_link(args["message_link"])
+            if link_gid is None:
+                raise ToolPermissionError("Use discord_get_dm_messages for DM message links.")
+            channel_id = link_cid
+            if not any(history_args.get(k) is not None for k in ("before", "after", "around")):
+                history_args["around"] = str(link_mid)
+        else:
+            channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+
+        channel = await self._get_allowed_channel(channel_id, require_read=True)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise ValueError(f"Channel {channel_id} is not messageable.")
+        return await self._read_history_page(channel, history_args)
+
     async def tool_get_message(self, args: dict[str, Any]) -> dict[str, Any]:
-        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
-        message_id = _parse_snowflake(args.get("message_id"), "message_id")
+        if "message_link" in args and args["message_link"] is not None:
+            link_gid, channel_id, message_id = _parse_message_link(args["message_link"])
+            if link_gid is None:
+                raise ToolPermissionError("Use discord_get_dm_messages for DM message links.")
+        else:
+            channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+            message_id = _parse_snowflake(args.get("message_id"), "message_id")
         channel = await self._get_allowed_channel(channel_id, require_read=True)
         if not isinstance(channel, discord.abc.Messageable):
             raise ValueError(f"Channel {channel_id} is not messageable.")
@@ -715,6 +891,296 @@ class PiDiscordBot(discord.Client):
         except discord.DiscordException as exc:
             raise _translate_discord_error(exc, f"fetch message {message_id}") from exc
         return {"message": _serialize_message(msg)}
+
+    async def _resolve_participating_dm_channel(
+        self,
+        *,
+        dm_channel_id: int | None = None,
+        user_id: int | None = None,
+    ) -> discord.DMChannel:
+        resolved_cid = dm_channel_id
+        if resolved_cid is None and user_id is not None:
+            resolved_cid = self._dm_channels_by_user.get(user_id)
+            if resolved_cid is None:
+                for ch in getattr(self, "private_channels", ()) or ():
+                    if isinstance(ch, discord.DMChannel) and getattr(ch, "recipient", None) is not None:
+                        if ch.recipient.id == user_id:
+                            resolved_cid = ch.id
+                            break
+            if resolved_cid is None:
+                verified = await self.mcp_server.store.get_verified_owner_dm(str(user_id))
+                if verified is not None:
+                    resolved_cid = int(verified.dm_channel_id)
+            if resolved_cid is None:
+                raise ToolPermissionError(
+                    f"No existing 1:1 DM channel observed for user {user_id}; unsolicited DM creation is disabled."
+                )
+
+        if resolved_cid is None:
+            raise ValueError("Provide dm_channel_id, message_link, or a previously observed user_id.")
+
+        channel = self.get_channel(resolved_cid)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(resolved_cid)
+            except discord.DiscordException as exc:
+                raise _translate_discord_error(exc, f"resolve DM channel {resolved_cid}") from exc
+
+        if isinstance(channel, discord.GroupChannel) or getattr(channel, "guild", None) is not None:
+            raise ToolPermissionError("Only bot-participating 1:1 DM channels are accessible (no group DMs or guild channels).")
+        if not isinstance(channel, discord.DMChannel):
+            raise ToolPermissionError(f"Channel {resolved_cid} is not a 1:1 DM channel.")
+
+        recipient = getattr(channel, "recipient", None)
+        if user_id is not None and recipient is not None and recipient.id != user_id:
+            raise ToolPermissionError(f"DM channel {resolved_cid} does not belong to requested participant {user_id}.")
+        return channel
+
+    async def tool_get_dm_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        history_args = dict(args)
+        dm_channel_id: int | None = None
+        user_id: int | None = None
+
+        if "message_link" in args and args["message_link"] is not None:
+            link_gid, link_cid, link_mid = _parse_message_link(args["message_link"])
+            if link_gid is not None:
+                raise ToolPermissionError("message_link must be a DM link (/channels/@me/...) for discord_get_dm_messages.")
+            dm_channel_id = link_cid
+            if not any(history_args.get(k) is not None for k in ("before", "after", "around")):
+                history_args["around"] = str(link_mid)
+        if "dm_channel_id" in args and args["dm_channel_id"] is not None:
+            dm_channel_id = _parse_snowflake(args["dm_channel_id"], "dm_channel_id")
+        if "user_id" in args and args["user_id"] is not None:
+            user_id = _parse_snowflake(args["user_id"], "user_id")
+
+        channel = await self._resolve_participating_dm_channel(dm_channel_id=dm_channel_id, user_id=user_id)
+        page = await self._read_history_page(channel, history_args)
+        recipient = getattr(channel, "recipient", None)
+        if recipient is not None:
+            page["participant_user_id"] = str(recipient.id)
+        return page
+
+    async def tool_open_attachment(self, args: dict[str, Any]) -> dict[str, Any] | McpToolResult:
+        is_dm_link = False
+        if "message_link" in args and args["message_link"] is not None:
+            link_gid, channel_id, message_id = _parse_message_link(args["message_link"])
+            is_dm_link = link_gid is None
+        else:
+            channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+            message_id = _parse_snowflake(args.get("message_id"), "message_id")
+
+        channel: Any
+        if is_dm_link:
+            channel = await self._resolve_participating_dm_channel(dm_channel_id=channel_id)
+        else:
+            maybe_ch = self.get_channel(channel_id)
+            if isinstance(maybe_ch, discord.DMChannel):
+                channel = await self._resolve_participating_dm_channel(dm_channel_id=channel_id)
+            else:
+                channel = await self._get_allowed_channel(channel_id, require_read=True)
+
+        try:
+            msg = await channel.fetch_message(message_id)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"fetch message {message_id}") from exc
+
+        attachments = list(getattr(msg, "attachments", None) or [])
+        if not attachments:
+            raise ValueError(f"Message {message_id} has no attachments.")
+
+        raw_att_id = args.get("attachment_id")
+        if raw_att_id is not None:
+            target_att_id = _parse_snowflake(raw_att_id, "attachment_id")
+            selected = next((att for att in attachments if int(att.id) == target_att_id), None)
+            if selected is None:
+                raise ValueError(f"Attachment {target_att_id} not found on message {message_id}.")
+        elif len(attachments) == 1:
+            selected = attachments[0]
+        else:
+            raise ValueError("attachment_id is required when a message has multiple attachments.")
+
+        return await open_attachment_content(selected, session=getattr(self, "_cdn_session", None))
+
+    @staticmethod
+    def _parse_iso_utc(raw: str, field_name: str) -> datetime:
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be a valid ISO-8601 UTC timestamp.") from exc
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @staticmethod
+    def _serialize_search_hit(raw_msg: dict[str, Any], guild_id: int) -> dict[str, Any]:
+        cid = str(raw_msg.get("channel_id", ""))
+        mid = str(raw_msg.get("id", ""))
+        author = raw_msg.get("author") or {}
+        uname = author.get("username") or "unknown"
+        disc = author.get("discriminator")
+        author_name = f"{uname}#{disc}" if disc and disc != "0" else uname
+        ref = raw_msg.get("message_reference") or {}
+        raw_atts = list(raw_msg.get("attachments") or [])
+        return {
+            "message_id": mid,
+            "channel_id": cid,
+            "guild_id": str(guild_id),
+            "author_id": str(author.get("id", "")),
+            "author_name": author_name,
+            "author_is_bot": bool(author.get("bot", False)),
+            "created_at": raw_msg.get("timestamp"),
+            "reply_to_message_id": str(ref["message_id"]) if ref.get("message_id") else None,
+            "content_untrusted": raw_msg.get("content") or "",
+            "attachment_count": len(raw_atts),
+            "attachments": [serialize_attachment_dict(a) for a in raw_atts[:MAX_ATTACHMENTS_PER_MESSAGE]],
+            "jump_url": f"https://discord.com/channels/{guild_id}/{cid}/{mid}",
+        }
+
+    async def tool_search_messages(self, args: dict[str, Any]) -> dict[str, Any]:
+        guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
+        guild = self._get_allowed_guild(guild_id)
+
+        params: list[tuple[str, str]] = []
+        if "content" in args and args["content"] is not None:
+            content = args["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("content must be a non-empty string.")
+            params.append(("content", content.strip()[:200]))
+
+        if "author_id" in args and args["author_id"] is not None:
+            raw_authors = args["author_id"]
+            author_list = [raw_authors] if isinstance(raw_authors, str) else list(raw_authors)
+            for item in author_list[:25]:
+                params.append(("author_id", str(_parse_snowflake(item, "author_id"))))
+
+        channel_scoped = False
+        if "channel_id" in args and args["channel_id"] is not None:
+            raw_channels = args["channel_id"]
+            chan_list = [raw_channels] if isinstance(raw_channels, str) else list(raw_channels)
+            for item in chan_list[:25]:
+                cid = _parse_snowflake(item, "channel_id")
+                ch = await self._get_allowed_channel(cid, require_read=True)
+                if getattr(ch, "nsfw", False):
+                    raise ToolPermissionError(f"NSFW channel {cid} is excluded from search.")
+                params.append(("channel_id", str(cid)))
+                channel_scoped = True
+
+        if "has" in args and args["has"] is not None:
+            for tag in args["has"]:
+                if tag not in VALID_SEARCH_HAS:
+                    raise ValueError(f"Unsupported 'has' filter: {tag!r}.")
+                params.append(("has", tag))
+
+        if "min_date" in args and args["min_date"] is not None:
+            dt = self._parse_iso_utc(args["min_date"], "min_date")
+            params.append(("min_id", str(discord.utils.time_snowflake(dt, high=False))))
+        if "max_date" in args and args["max_date"] is not None:
+            dt = self._parse_iso_utc(args["max_date"], "max_date")
+            params.append(("max_id", str(discord.utils.time_snowflake(dt, high=True))))
+
+        sort_by = args.get("sort_by", "timestamp")
+        sort_order = args.get("sort_order", "desc")
+        limit = args.get("limit", MAX_SEARCH_LIMIT)
+        offset = args.get("offset", 0)
+        if sort_by not in {"timestamp", "relevance"}:
+            raise ValueError("sort_by must be 'timestamp' or 'relevance'.")
+        if sort_order not in {"desc", "asc"}:
+            raise ValueError("sort_order must be 'desc' or 'asc'.")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= MAX_SEARCH_LIMIT):
+            raise ValueError(f"limit must be an integer between 1 and {MAX_SEARCH_LIMIT}.")
+        if not isinstance(offset, int) or isinstance(offset, bool) or not (0 <= offset <= MAX_SEARCH_OFFSET):
+            raise ValueError(f"offset must be an integer between 0 and {MAX_SEARCH_OFFSET}.")
+
+        params.extend(
+            [
+                ("sort_by", sort_by),
+                ("sort_order", sort_order),
+                ("limit", str(limit)),
+                ("offset", str(offset)),
+            ]
+        )
+
+        route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=guild_id)
+        try:
+            data = await self.http.request(route, params=params)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"search messages in guild {guild_id}") from exc
+
+        # Handle HTTP 202 indexing response (code 110000) with one bounded retry.
+        if isinstance(data, dict) and "messages" not in data and (data.get("code") == 110000 or "retry_after" in data):
+            retry_after = float(data.get("retry_after") or 1.0)
+            if retry_after <= 2.0:
+                await asyncio.sleep(max(0.05, retry_after))
+                try:
+                    data = await self.http.request(route, params=params)
+                except discord.DiscordException as exc:
+                    raise _translate_discord_error(exc, f"search messages in guild {guild_id}") from exc
+            if isinstance(data, dict) and "messages" not in data:
+                return {
+                    "guild_id": str(guild_id),
+                    "indexing": True,
+                    "retry_after": retry_after,
+                    "messages": [],
+                    "partial": True,
+                }
+
+        raw_groups = list((data or {}).get("messages") or [])
+        filtered_hits: list[dict[str, Any]] = []
+        omitted = 0
+        for group in raw_groups:
+            if not isinstance(group, list) or not group:
+                continue
+            hit = next((m for m in group if isinstance(m, dict) and m.get("hit")), group[0])
+            if not isinstance(hit, dict) or not hit.get("channel_id"):
+                continue
+            cid = int(hit["channel_id"])
+            ch = guild.get_channel(cid)
+            if ch is None or not self._can_read_channel(ch) or getattr(ch, "nsfw", False):
+                omitted += 1
+                continue
+            filtered_hits.append(self._serialize_search_hit(hit, guild_id))
+
+        has_more = len(raw_groups) >= limit and (offset + limit) <= MAX_SEARCH_OFFSET
+        result: dict[str, Any] = {
+            "guild_id": str(guild_id),
+            "messages": filtered_hits,
+            "returned_count": len(filtered_hits),
+            "next_offset": offset + limit if has_more else None,
+            "partial": omitted > 0 or has_more,
+        }
+        # Only expose total_results when the query itself was explicitly scoped to verified readable channels and no hits were withheld.
+        if channel_scoped and omitted == 0 and isinstance(data, dict) and "total_results" in data:
+            result["total_results"] = int(data["total_results"])
+        return result
+
+    async def tool_find_member(self, args: dict[str, Any]) -> dict[str, Any]:
+        guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
+        self._get_allowed_guild(guild_id)
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip() or len(query.strip()) > 100:
+            raise ValueError("query must be a non-empty string up to 100 characters.")
+        limit = args.get("limit", 5)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not (1 <= limit <= 10):
+            raise ValueError("limit must be an integer between 1 and 10.")
+
+        route = Route("GET", "/guilds/{guild_id}/members/search", guild_id=guild_id)
+        try:
+            raw_members = await self.http.request(route, params={"query": query.strip(), "limit": str(limit)})
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"search members in guild {guild_id}") from exc
+
+        members: list[dict[str, Any]] = []
+        for entry in raw_members or []:
+            user = entry.get("user") or {}
+            members.append(
+                {
+                    "user_id": str(user.get("id", "")),
+                    "username": user.get("username"),
+                    "display_name": entry.get("nick") or user.get("global_name") or user.get("username"),
+                    "bot": bool(user.get("bot", False)),
+                }
+            )
+        return {"guild_id": str(guild_id), "members": members}
 
     async def tool_get_guild_settings(self, args: dict[str, Any]) -> dict[str, Any]:
         guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
@@ -1420,6 +1886,89 @@ class PiDiscordBot(discord.Client):
             "ok": True,
         }
 
+    async def tool_moderate_member(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
+        user_id = _parse_snowflake(args.get("user_id"), "user_id")
+        action = args.get("action")
+        if action not in {"kick", "ban", "timeout", "remove_timeout"}:
+            raise ValueError("action must be one of: kick, ban, timeout, remove_timeout.")
+
+        reason = args.get("reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 512):
+            raise ValueError("reason must be a string up to 512 characters.")
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else "pi_bridge moderation action"
+
+        guild = self._get_allowed_guild(guild_id)
+        if self.user is not None and user_id == self.user.id:
+            raise ToolPermissionError("Cannot moderate the bot itself.")
+        if getattr(guild, "owner_id", None) == user_id:
+            raise ToolPermissionError("Cannot moderate the server owner.")
+
+        perm_map = {
+            "kick": ("kick_members", "Kick Members"),
+            "ban": ("ban_members", "Ban Members"),
+            "timeout": ("moderate_members", "Moderate Members"),
+            "remove_timeout": ("moderate_members", "Moderate Members"),
+        }
+        flag, label = perm_map[action]
+        self._require_guild_permission(guild, flag, label)
+
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.DiscordException as exc:
+                raise _translate_discord_error(exc, f"fetch member {user_id}") from exc
+
+        me = guild.me
+        assert me is not None
+        if getattr(guild, "owner_id", None) != me.id:
+            bot_top = getattr(me, "top_role", None)
+            member_top = getattr(member, "top_role", None)
+            if bot_top is not None and member_top is not None:
+                at_or_above = (
+                    bot_top <= member_top
+                    if isinstance(bot_top, discord.Role) and isinstance(member_top, discord.Role)
+                    else getattr(bot_top, "position", 0) <= getattr(member_top, "position", 0)
+                )
+                if at_or_above:
+                    raise ToolPermissionError(
+                        f"Cannot {action} member {user_id} because their highest role is at or above the bot's highest role."
+                    )
+
+        duration_minutes: int | None = None
+        if action == "timeout":
+            raw_dur = args.get("duration_minutes")
+            if not isinstance(raw_dur, int) or isinstance(raw_dur, bool) or not (1 <= raw_dur <= MAX_TIMEOUT_MINUTES):
+                raise ValueError(f"duration_minutes must be an integer between 1 and {MAX_TIMEOUT_MINUTES} for timeout.")
+            duration_minutes = raw_dur
+
+        try:
+            if action == "kick":
+                await member.kick(reason=clean_reason)
+            elif action == "ban":
+                # Never implicitly delete message history on ban.
+                await member.ban(reason=clean_reason, delete_message_seconds=0)
+            elif action == "timeout":
+                assert duration_minutes is not None
+                await member.timeout(timedelta(minutes=duration_minutes), reason=clean_reason)
+            else:
+                await member.timeout(None, reason=clean_reason)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"{action} member {user_id}") from exc
+
+        result: dict[str, Any] = {
+            "guild_id": str(guild.id),
+            "user_id": str(member.id),
+            "action": action,
+            "ok": True,
+        }
+        if duration_minutes is not None:
+            result["duration_minutes"] = duration_minutes
+        return result
+
     async def _is_reply_to_bot(self, message: discord.Message) -> bool:
         if self.user is None or message.reference is None or message.reference.message_id is None:
             return False
@@ -1466,6 +2015,7 @@ class PiDiscordBot(discord.Client):
         trigger_type: str | None = None
 
         if is_dm:
+            self._dm_channels_by_user[message.author.id] = message.channel.id
             if not self.config.allow_owner_dms or message.author.id not in self.config.owner_user_ids:
                 return
             await self.mcp_server.store.record_verified_owner_dm(
@@ -1527,6 +2077,7 @@ class PiDiscordBot(discord.Client):
             if message.reference and message.reference.message_id
             else None
         )
+        raw_atts = list(getattr(message, "attachments", None) or [])
         data = {
             "trigger_type": trigger_type,
             "guild_id": guild_id,
@@ -1537,7 +2088,8 @@ class PiDiscordBot(discord.Client):
             "is_dm": is_dm,
             "reply_to_message_id": reply_id,
             "content_untrusted": message.content or "",
-            "attachment_count": len(message.attachments),
+            "attachment_count": len(raw_atts),
+            "attachments": [serialize_attachment(att) for att in raw_atts[:MAX_ATTACHMENTS_PER_MESSAGE]],
             "jump_url": message.jump_url,
         }
         await self.mcp_server.dispatch_event(

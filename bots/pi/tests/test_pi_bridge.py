@@ -15,6 +15,7 @@ import discord
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
+from pi_bridge.attachments import serialize_attachment, validate_discord_cdn_url
 from pi_bridge.config import DEFAULT_OWNER_USER_IDS, PiBridgeConfig
 from pi_bridge.discord_client import PiDiscordBot, _is_obvious_question, build_pi_intents
 from pi_bridge.mcp_server import PiMcpServer
@@ -1702,6 +1703,324 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
             self.assertIn("pi_bridge.state", sql)
 
         await store.close()
+
+    async def test_search_dm_history_attachments_and_moderation(self) -> None:
+        self.bot.config = replace(
+            self.config,
+            allowed_guild_ids=frozenset(),
+            allowed_channel_ids=frozenset(),
+            writes_enabled=True,
+            owner_user_ids=frozenset({999}),
+        )
+        self.mcp_server.config = self.bot.config
+
+        # 1) Native guild search: query serialization, 202 indexing retry, per-channel/NSFW filtering
+        me = SimpleNamespace(id=777, guild_permissions=discord.Permissions(kick_members=True, ban_members=True, moderate_members=True), top_role=SimpleNamespace(position=10))
+        ch_ok = MagicMock(spec=discord.TextChannel)
+        ch_ok.id = 222
+        ch_ok.nsfw = False
+        ch_ok.permissions_for = MagicMock(return_value=discord.Permissions(view_channel=True, read_message_history=True))
+
+        ch_nsfw = MagicMock(spec=discord.TextChannel)
+        ch_nsfw.id = 223
+        ch_nsfw.nsfw = True
+        ch_nsfw.permissions_for = MagicMock(return_value=discord.Permissions(view_channel=True, read_message_history=True))
+
+        ch_hidden = MagicMock(spec=discord.TextChannel)
+        ch_hidden.id = 224
+        ch_hidden.nsfw = False
+        ch_hidden.permissions_for = MagicMock(return_value=discord.Permissions(view_channel=False, read_message_history=False))
+
+        guild = SimpleNamespace(
+            id=111,
+            owner_id=999,
+            me=me,
+            get_channel=lambda cid: {222: ch_ok, 223: ch_nsfw, 224: ch_hidden}.get(cid),
+        )
+        ch_ok.guild = guild
+        ch_nsfw.guild = guild
+        ch_hidden.guild = guild
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: {222: ch_ok, 223: ch_nsfw, 224: ch_hidden}.get(cid))
+
+        search_calls: list[tuple[str, list[tuple[str, str]]]] = []
+
+        async def fake_http_request(route, **kwargs):
+            search_calls.append((route.path, list(kwargs.get("params") or [])))
+            if len(search_calls) == 1:
+                return {"code": 110000, "retry_after": 0.05}
+            return {
+                "total_results": 3,
+                "messages": [
+                    [{"id": "101", "channel_id": "222", "hit": True, "content": "hello", "timestamp": "2026-12-01T00:00:00Z", "author": {"id": "42", "username": "alice"}, "attachments": [{"id": "901", "filename": "a\n.png", "content_type": "image/png", "size": 123, "url": "https://cdn.discordapp.com/secret.png"}]}],
+                    [{"id": "102", "channel_id": "223", "hit": True, "content": "nsfw", "timestamp": "2026-12-01T00:00:00Z", "author": {"id": "42", "username": "alice"}, "attachments": []}],
+                    [{"id": "103", "channel_id": "224", "hit": True, "content": "secret", "timestamp": "2026-12-01T00:00:00Z", "author": {"id": "42", "username": "alice"}, "attachments": []}],
+                ],
+            }
+
+        self.bot.http.request = AsyncMock(side_effect=fake_http_request)
+        s_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 90,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_search_messages",
+                    "arguments": {
+                        "guild_id": "111",
+                        "content": "hello",
+                        "author_id": ["42"],
+                        "has": ["image"],
+                        "min_date": "2026-12-01T00:00:00Z",
+                        "limit": 25,
+                    },
+                },
+            },
+        )
+        s_payload = json.loads((await s_resp.json())["result"]["content"][0]["text"])
+        self.assertEqual(len(search_calls), 2)
+        self.assertEqual(s_payload["returned_count"], 1)
+        self.assertTrue(s_payload["partial"])
+        self.assertNotIn("total_results", s_payload)  # inaccessible counts withheld
+        self.assertEqual(s_payload["messages"][0]["attachments"][0]["filename"], "a.png")
+        self.assertNotIn("url", s_payload["messages"][0]["attachments"][0])
+
+        # 2) Bot-participating 1:1 DM history (owner & non-owner) + GroupChannel rejection
+        dm_other = MagicMock(spec=discord.DMChannel)
+        dm_other.id = 8889
+        dm_other.guild = None
+        dm_other.recipient = SimpleNamespace(id=42)
+
+        async def _dm_hist(**_kwargs):
+            yield SimpleNamespace(
+                id=501,
+                channel=dm_other,
+                guild=None,
+                author=SimpleNamespace(id=42, bot=False, __str__=lambda s: "alice"),
+                created_at=utc_now(),
+                reference=None,
+                content="hi pi",
+                attachments=[],
+                jump_url="https://discord.com/channels/@me/8889/501",
+            )
+
+        dm_other.history = MagicMock(return_value=_dm_hist())
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: {222: ch_ok, 8889: dm_other}.get(cid))
+
+        # Non-owner DM observation records participant channel for history, without firing webhook event
+        self.received_webhooks.clear()
+        await self.bot.on_message(
+            SimpleNamespace(id=501, channel=dm_other, guild=None, author=SimpleNamespace(id=42, bot=False), webhook_id=None, mentions=[], reference=None, content="hi pi", attachments=[], jump_url="")
+        )
+        self.assertEqual(len(self.received_webhooks), 0)
+
+        dm_hist_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 91, "method": "tools/call", "params": {"name": "discord_get_dm_messages", "arguments": {"user_id": "42"}}},
+        )
+        dm_payload = json.loads((await dm_hist_resp.json())["result"]["content"][0]["text"])
+        self.assertEqual(dm_payload["participant_user_id"], "42")
+        self.assertEqual(len(dm_payload["messages"]), 1)
+
+        # GroupChannel DM rejected
+        group_dm = MagicMock(spec=discord.GroupChannel)
+        group_dm.id = 8890
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: {222: ch_ok, 8889: dm_other, 8890: group_dm}.get(cid))
+        grp_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 92, "method": "tools/call", "params": {"name": "discord_get_dm_messages", "arguments": {"dm_channel_id": "8890"}}},
+        )
+        self.assertTrue((await grp_resp.json())["result"]["isError"])
+
+        # 3) Attachments: CDN SSRF guard + genuine MCP image content + video metadata-only
+        with self.assertRaises(ValueError):
+            validate_discord_cdn_url("http://cdn.discordapp.com/a.png")
+        with self.assertRaises(ValueError):
+            validate_discord_cdn_url("https://evil.example.com/a.png")
+
+        cdn_app = web.Application()
+        cdn_app.router.add_get("/img.png", lambda _r: web.Response(body=b"\x89PNG\r\n\x1a\n", content_type="image/png"))
+        cdn_server = TestServer(cdn_app)
+        await cdn_server.start_server()
+        try:
+            img_url = str(cdn_server.make_url("/img.png"))
+            att_img = SimpleNamespace(id=910, filename="chart.png", content_type="image/png", size=8, width=10, height=10, description="chart", duration=None, url=img_url)
+            att_vid = SimpleNamespace(id=911, filename="clip.mp4", content_type="video/mp4", size=1024, width=640, height=360, description=None, duration=4.5, url=img_url)
+            ch_ok.fetch_message = AsyncMock(return_value=SimpleNamespace(id=601, attachments=[att_img, att_vid]))
+
+            # Test genuine MCP image block via open_attachment with patched CDN host validator
+            with patch("pi_bridge.attachments.validate_discord_cdn_url", return_value=img_url):
+                open_img = await self.client.post(
+                    "/mcp",
+                    headers=self._auth_headers(),
+                    json={"jsonrpc": "2.0", "id": 93, "method": "tools/call", "params": {"name": "discord_open_attachment", "arguments": {"channel_id": "222", "message_id": "601", "attachment_id": "910"}}},
+                )
+            open_img_res = (await open_img.json())["result"]
+            self.assertFalse(open_img_res["isError"])
+            self.assertEqual(open_img_res["content"][1]["type"], "image")
+            self.assertEqual(open_img_res["content"][1]["mimeType"], "image/png")
+
+            open_vid = await self.client.post(
+                "/mcp",
+                headers=self._auth_headers(),
+                json={"jsonrpc": "2.0", "id": 94, "method": "tools/call", "params": {"name": "discord_open_attachment", "arguments": {"channel_id": "222", "message_id": "601", "attachment_id": "911"}}},
+            )
+            vid_meta = json.loads((await open_vid.json())["result"]["content"][0]["text"])
+            self.assertFalse(vid_meta["opened"])
+            self.assertEqual(vid_meta["duration_seconds"], 4.5)
+        finally:
+            await cdn_server.close()
+
+        # 4) Moderation tool: ban uses delete_message_seconds=0, timeout enforces duration, owner/hierarchy blocked
+        target = SimpleNamespace(id=42, top_role=SimpleNamespace(position=2), kick=AsyncMock(), ban=AsyncMock(), timeout=AsyncMock())
+        high_target = SimpleNamespace(id=43, top_role=SimpleNamespace(position=10), kick=AsyncMock(), ban=AsyncMock(), timeout=AsyncMock())
+        guild.get_member = lambda uid: {42: target, 43: high_target}.get(uid)
+
+        ban_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 95, "method": "tools/call", "params": {"name": "discord_moderate_member", "arguments": {"guild_id": "111", "user_id": "42", "action": "ban", "reason": "spam"}}},
+        )
+        self.assertFalse((await ban_resp.json())["result"]["isError"])
+        target.ban.assert_awaited_once_with(reason="spam", delete_message_seconds=0)
+
+        owner_mod = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 96, "method": "tools/call", "params": {"name": "discord_moderate_member", "arguments": {"guild_id": "111", "user_id": "999", "action": "kick"}}},
+        )
+        self.assertTrue((await owner_mod.json())["result"]["isError"])
+
+        high_mod = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 97, "method": "tools/call", "params": {"name": "discord_moderate_member", "arguments": {"guild_id": "111", "user_id": "43", "action": "timeout", "duration_minutes": 10}}},
+        )
+        self.assertTrue((await high_mod.json())["result"]["isError"])
+
+        to_ok = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 98, "method": "tools/call", "params": {"name": "discord_moderate_member", "arguments": {"guild_id": "111", "user_id": "42", "action": "timeout", "duration_minutes": 15}}},
+        )
+        self.assertFalse((await to_ok.json())["result"]["isError"])
+        target.timeout.assert_awaited_once()
+
+    async def test_pdf_isolated_extraction_fallbacks_and_scoped_search_total_results(self) -> None:
+        self.bot.config = replace(
+            self.config,
+            allowed_guild_ids=frozenset(),
+            allowed_channel_ids=frozenset(),
+            writes_enabled=True,
+        )
+        self.mcp_server.config = self.bot.config
+
+        # Build a minimal valid PDF with real extractable text ("Hello Pi PDF")
+        def _make_pdf(stream_text: str) -> bytes:
+            stream_bytes = stream_text.encode("latin1")
+            objs = [
+                b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+                b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+                b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+                b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+                f"5 0 obj << /Length {len(stream_bytes)} >>\nstream\n".encode("latin1") + stream_bytes + b"\nendstream\nendobj\n",
+            ]
+            out = bytearray(b"%PDF-1.4\n")
+            offsets = []
+            for obj in objs:
+                offsets.append(len(out))
+                out.extend(obj)
+            xref_pos = len(out)
+            out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("latin1"))
+            for off in offsets:
+                out.extend(f"{off:010d} 00000 n \n".encode("latin1"))
+            out.extend(f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin1"))
+            return bytes(out)
+
+        text_pdf = _make_pdf("BT /F1 12 Tf 72 720 Td (Hello Pi PDF) Tj ET")
+        scanned_pdf = _make_pdf("")
+        bad_pdf = b"%PDF-1.4\nnot-a-valid-pdf-body"
+
+        cdn_app = web.Application()
+        cdn_app.router.add_get("/text.pdf", lambda _r: web.Response(body=text_pdf, content_type="application/pdf"))
+        cdn_app.router.add_get("/scan.pdf", lambda _r: web.Response(body=scanned_pdf, content_type="application/pdf"))
+        cdn_app.router.add_get("/bad.pdf", lambda _r: web.Response(body=bad_pdf, content_type="application/pdf"))
+        cdn_server = TestServer(cdn_app)
+        await cdn_server.start_server()
+
+        ch = MagicMock(spec=discord.TextChannel)
+        ch.id = 222
+        ch.nsfw = False
+        guild = SimpleNamespace(
+            id=111,
+            me=SimpleNamespace(id=777),
+            get_channel=lambda cid: ch if cid == 222 else None,
+        )
+        ch.guild = guild
+        ch.permissions_for = MagicMock(return_value=discord.Permissions(view_channel=True, read_message_history=True))
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: ch if cid == 222 else None)
+
+        try:
+            att_text = SimpleNamespace(id=920, filename="doc.pdf", content_type="application/pdf", size=len(text_pdf), width=None, height=None, description=None, duration=None, url=str(cdn_server.make_url("/text.pdf")))
+            att_scan = SimpleNamespace(id=921, filename="scan.pdf", content_type="application/pdf", size=len(scanned_pdf), width=None, height=None, description=None, duration=None, url=str(cdn_server.make_url("/scan.pdf")))
+            att_bad = SimpleNamespace(id=922, filename="bad.pdf", content_type="application/pdf", size=len(bad_pdf), width=None, height=None, description=None, duration=None, url=str(cdn_server.make_url("/bad.pdf")))
+            ch.fetch_message = AsyncMock(return_value=SimpleNamespace(id=602, attachments=[att_text, att_scan, att_bad]))
+
+            with patch("pi_bridge.attachments.validate_discord_cdn_url", side_effect=lambda u: u):
+                r_text = await self.client.post(
+                    "/mcp",
+                    headers=self._auth_headers(),
+                    json={"jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": {"name": "discord_open_attachment", "arguments": {"channel_id": "222", "message_id": "602", "attachment_id": "920"}}},
+                )
+                p_text = json.loads((await r_text.json())["result"]["content"][0]["text"])
+                self.assertTrue(p_text["opened"])
+                self.assertEqual(p_text["page_count"], 1)
+                self.assertIn("Hello Pi PDF", p_text["text"])
+
+                r_scan = await self.client.post(
+                    "/mcp",
+                    headers=self._auth_headers(),
+                    json={"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "discord_open_attachment", "arguments": {"channel_id": "222", "message_id": "602", "attachment_id": "921"}}},
+                )
+                p_scan = json.loads((await r_scan.json())["result"]["content"][0]["text"])
+                self.assertFalse(p_scan["opened"])
+                self.assertIn("scanned", p_scan["reason"].lower())
+
+                r_bad = await self.client.post(
+                    "/mcp",
+                    headers=self._auth_headers(),
+                    json={"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "discord_open_attachment", "arguments": {"channel_id": "222", "message_id": "602", "attachment_id": "922"}}},
+                )
+                p_bad = json.loads((await r_bad.json())["result"]["content"][0]["text"])
+                self.assertFalse(p_bad["opened"])
+        finally:
+            await cdn_server.close()
+
+        # Unscoped search omits total_results even when omitted == 0; channel-scoped search includes it
+        self.bot.http.request = AsyncMock(
+            return_value={
+                "total_results": 10,
+                "messages": [[{"id": "101", "channel_id": "222", "hit": True, "content": "hi", "timestamp": "2026-12-01T00:00:00Z", "author": {"id": "42", "username": "alice"}, "attachments": []}]],
+            }
+        )
+        unscoped = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": {"name": "discord_search_messages", "arguments": {"guild_id": "111", "content": "hi"}}},
+        )
+        self.assertNotIn("total_results", json.loads((await unscoped.json())["result"]["content"][0]["text"]))
+
+        scoped = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "discord_search_messages", "arguments": {"guild_id": "111", "channel_id": "222", "content": "hi"}}},
+        )
+        self.assertEqual(json.loads((await scoped.json())["result"]["content"][0]["text"])["total_results"], 10)
 
     async def test_cohost_missing_token_fails_isolated(self) -> None:
         app = web.Application()

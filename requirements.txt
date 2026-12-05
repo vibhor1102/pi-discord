@@ -2,3 +2,4 @@ discord.py==2.7.1
 aiohttp==3.13.5
 asyncpg==0.31.0
 coc.py==3.10.0
+pypdf==7.2.0

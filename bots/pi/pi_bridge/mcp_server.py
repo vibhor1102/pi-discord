@@ -11,6 +11,7 @@ import uuid
 
 from aiohttp import web
 
+from .attachments import McpToolResult
 from .config import PiBridgeConfig
 from .storage import (
     BridgeStore,
@@ -279,6 +280,12 @@ class PiMcpServer:
             return {
                 "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
                 "isError": True,
+            }
+
+        if isinstance(payload, McpToolResult):
+            return {
+                "content": payload.content,
+                "isError": False,
             }
 
         return {
