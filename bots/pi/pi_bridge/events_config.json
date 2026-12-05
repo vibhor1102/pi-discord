@@ -1,0 +1,65 @@
+{
+  "events": [
+    {
+      "name": "discord.message.received",
+      "description": "Triggered when a user directly mentions the Pi bot, explicitly replies to a bot-authored message (even with ping suppressed), or sends an allowed owner DM.",
+      "delivery": ["webhook"],
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "guild_id": {
+            "type": "string",
+            "description": "Optional Discord guild ID to filter events to a single allowed server."
+          },
+          "channel_id": {
+            "type": "string",
+            "description": "Optional Discord channel ID to filter events to a single allowed channel."
+          },
+          "trigger_type": {
+            "type": "string",
+            "enum": ["mention", "reply", "owner_dm"],
+            "description": "Optional trigger filter: direct bot mention, reply to bot message, or owner DM."
+          },
+          "include_owner_dm": {
+            "type": "boolean",
+            "description": "Whether to include owner DM triggers when PI_ALLOW_OWNER_DMS is enabled."
+          }
+        },
+        "additionalProperties": false
+      },
+      "payloadSchema": {
+        "type": "object",
+        "properties": {
+          "trigger_type": {
+            "type": "string",
+            "enum": ["mention", "reply", "owner_dm"]
+          },
+          "guild_id": { "type": ["string", "null"] },
+          "channel_id": { "type": "string" },
+          "message_id": { "type": "string" },
+          "author_id": { "type": "string" },
+          "author_name": { "type": "string" },
+          "is_dm": { "type": "boolean" },
+          "reply_to_message_id": { "type": ["string", "null"] },
+          "content_untrusted": { "type": "string" },
+          "attachment_count": { "type": "integer" },
+          "jump_url": { "type": "string" }
+        },
+        "required": [
+          "trigger_type",
+          "guild_id",
+          "channel_id",
+          "message_id",
+          "author_id",
+          "author_name",
+          "is_dm",
+          "reply_to_message_id",
+          "content_untrusted",
+          "attachment_count",
+          "jump_url"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
