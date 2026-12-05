@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import os
 from pathlib import Path
+import shutil
 from typing import Callable, Mapping
+
+LOGGER = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DOTENV_PATH = REPO_ROOT / ".env"
@@ -117,19 +121,77 @@ def build_pak_env(env: Mapping[str, str], internal_port: int) -> dict[str, str]:
     return scoped
 
 
+MACRION_ENV_MAPPINGS = (
+    ("MACRION_DISCORD_BOT_TOKEN", "DISCORD_BOT_TOKEN"),
+    ("MACRION_DISCORD_GUILD_ID", "DISCORD_GUILD_ID"),
+    ("MACRION_DISCORD_LOG_CHANNEL_ID", "DISCORD_LOG_CHANNEL_ID"),
+)
+
+
+def _resolve_macrion_effective_env(env: Mapping[str, str]) -> dict[str, str]:
+    resolved: dict[str, str] = {}
+    for prefixed, legacy in MACRION_ENV_MAPPINGS:
+        val = env.get(prefixed, "").strip() or env.get(legacy, "").strip()
+        if val:
+            resolved[legacy] = val
+    return resolved
+
+
+def has_macrion_credentials(env: Mapping[str, str]) -> bool:
+    resolved = _resolve_macrion_effective_env(env)
+    return all(target in resolved for _, target in MACRION_ENV_MAPPINGS)
+
+
+def resolve_macrion_enabled(env: Mapping[str, str]) -> bool:
+    has_creds = has_macrion_credentials(env)
+    raw = env.get("ENABLE_MACRION_JR", "").strip()
+    if not raw:
+        return has_creds
+    explicit = read_bool(env, "ENABLE_MACRION_JR", False)
+    if not explicit:
+        return False
+    if not has_creds:
+        LOGGER.error(
+            "ENABLE_MACRION_JR is true, but DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, and DISCORD_LOG_CHANNEL_ID (or MACRION_* equivalents) are required; keeping Macrion Jr disabled."
+        )
+        return False
+    return True
+
+
 def build_macrion_env(env: Mapping[str, str], internal_port: int) -> dict[str, str]:
     scoped = base_subprocess_env(env, REPO_ROOT / "bots" / "macrion-jr")
     scoped["PORT"] = str(internal_port)
-    mappings = (
-        ("MACRION_DISCORD_BOT_TOKEN", "DISCORD_BOT_TOKEN"),
-        ("MACRION_DISCORD_GUILD_ID", "DISCORD_GUILD_ID"),
-        ("MACRION_DISCORD_LOG_CHANNEL_ID", "DISCORD_LOG_CHANNEL_ID"),
-    )
-    for prefixed, target in mappings:
-        val = env.get(prefixed, "").strip()
-        if val:
-            scoped[target] = val
+    scoped.update(_resolve_macrion_effective_env(env))
     return scoped
+
+
+def has_pi_credentials(env: Mapping[str, str]) -> bool:
+    return all(
+        bool(env.get(key, "").strip())
+        for key in ("PI_DISCORD_TOKEN", "PI_MCP_AUTH_TOKEN")
+    )
+
+
+def resolve_pi_enabled(env: Mapping[str, str]) -> bool:
+    has_creds = has_pi_credentials(env)
+    raw = env.get("ENABLE_PI", "").strip()
+    if not raw:
+        return has_creds
+    explicit = read_bool(env, "ENABLE_PI", False)
+    if not explicit:
+        return False
+    if not has_creds:
+        LOGGER.error(
+            "ENABLE_PI is true, but PI_DISCORD_TOKEN and PI_MCP_AUTH_TOKEN are required; keeping Pi disabled."
+        )
+        return False
+    return True
+
+
+def is_render_live(env: Mapping[str, str]) -> bool:
+    is_render = env.get("RENDER", "").strip().lower() == "true"
+    is_pr_preview = env.get("IS_PULL_REQUEST", "").strip().lower() == "true"
+    return is_render and not is_pr_preview
 
 
 def build_pi_env(env: Mapping[str, str], internal_port: int) -> dict[str, str]:
@@ -140,12 +202,61 @@ def build_pi_env(env: Mapping[str, str], internal_port: int) -> dict[str, str]:
     scoped["PI_BRIDGE_HOST"] = "127.0.0.1"
     scoped["PI_BRIDGE_PORT"] = str(internal_port)
     scoped["PI_BRIDGE_COHOST"] = "false"
+    if "PI_DATABASE_URL" not in scoped and is_render_live(env):
+        pak_db = env.get("PAK_DATABASE_URL", "").strip() or env.get("DATABASE_URL", "").strip()
+        if pak_db:
+            scoped["PI_DATABASE_URL"] = pak_db
+    if "PI_DATABASE_URL" not in scoped:
+        scoped["PI_HOSTED_VOLATILE_STORAGE"] = "1"
+    else:
+        scoped.pop("PI_HOSTED_VOLATILE_STORAGE", None)
     if "PI_STATE_PATH" not in scoped:
         scoped["PI_STATE_PATH"] = str(REPO_ROOT / "data" / "pi_bridge.sqlite3")
     else:
         state_path = Path(scoped["PI_STATE_PATH"])
         if not state_path.is_absolute():
             scoped["PI_STATE_PATH"] = str(REPO_ROOT / state_path)
+    return scoped
+
+
+def has_pi_tunnel_credentials(env: Mapping[str, str]) -> bool:
+    return all(
+        bool(env.get(key, "").strip())
+        for key in ("PI_TUNNEL_ID", "PI_TUNNEL_API_KEY")
+    )
+
+
+def resolve_tunnel_client_bin(env: Mapping[str, str] | None = None) -> str | None:
+    local_bin = REPO_ROOT / ".bin" / "tunnel-client"
+    if local_bin.is_file():
+        return str(local_bin)
+    path_arg = env.get("PATH") if env is not None else None
+    return shutil.which("tunnel-client", path=path_arg) if path_arg is not None else shutil.which("tunnel-client")
+
+
+def resolve_pi_tunnel_enabled(env: Mapping[str, str]) -> bool:
+    if not is_render_live(env):
+        return False
+    if not resolve_pi_enabled(env):
+        return False
+    return has_pi_tunnel_credentials(env)
+
+
+def build_pi_tunnel_env(env: Mapping[str, str], _internal_port: int) -> dict[str, str]:
+    scoped: dict[str, str] = {}
+    for key in SAFE_BASE_ENV_KEYS:
+        val = env.get(key)
+        if val is not None:
+            scoped[key] = val
+
+    scoped["CONTROL_PLANE_TUNNEL_ID"] = env.get("PI_TUNNEL_ID", "").strip()
+    scoped["CONTROL_PLANE_API_KEY"] = env.get("PI_TUNNEL_API_KEY", "").strip()
+    scoped["PI_MCP_AUTH_HEADER"] = f"Bearer {env.get('PI_MCP_AUTH_TOKEN', '').strip()}"
+    scoped["MCP_EXTRA_HEADERS"] = "Authorization: env:PI_MCP_AUTH_HEADER"
+    scoped["MCP_OAUTH_DISCOVERY"] = "disabled"
+    scoped["HEALTH_LISTEN_ADDR"] = "127.0.0.1:0"
+    scoped["OPEN_WEB_UI"] = "false"
+    scoped["ALLOW_REMOTE_UI"] = "false"
     return scoped
 
 
@@ -160,6 +271,8 @@ class BotSpec:
     internal_port: int
     enabled: bool
     env_builder: EnvBuilder = field(repr=False)
+    command: tuple[str, ...] | None = None
+    ready_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +308,10 @@ class HostConfig:
         macrion_port = read_int(env, "HOST_MACRION_PORT", 18002)
         pi_port = read_int(env, "HOST_PI_PORT", 18003)
 
+        pi_enabled = resolve_pi_enabled(env)
+        pi_tunnel_enabled = resolve_pi_tunnel_enabled(env)
+        tunnel_bin = resolve_tunnel_client_bin(env) or "tunnel-client"
+
         bots = (
             BotSpec(
                 name="pak",
@@ -209,7 +326,7 @@ class HostConfig:
                 module="macrion_jr",
                 working_dir=REPO_ROOT / "bots" / "macrion-jr",
                 internal_port=macrion_port,
-                enabled=read_bool(env, "ENABLE_MACRION_JR", False),
+                enabled=resolve_macrion_enabled(env),
                 env_builder=build_macrion_env,
             ),
             BotSpec(
@@ -217,8 +334,23 @@ class HostConfig:
                 module="pi_bridge",
                 working_dir=REPO_ROOT / "bots" / "pi",
                 internal_port=pi_port,
-                enabled=read_bool(env, "ENABLE_PI", False),
+                enabled=pi_enabled,
                 env_builder=build_pi_env,
+            ),
+            BotSpec(
+                name="pi-tunnel",
+                module="tunnel-client",
+                working_dir=REPO_ROOT,
+                internal_port=pi_port,
+                enabled=pi_tunnel_enabled,
+                env_builder=build_pi_tunnel_env,
+                command=(
+                    tunnel_bin,
+                    "run",
+                    "--mcp.server-url",
+                    f"url=http://127.0.0.1:{pi_port}/mcp,channel=main",
+                ),
+                ready_url=f"http://127.0.0.1:{pi_port}/health",
             ),
         )
 

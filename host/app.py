@@ -168,6 +168,9 @@ class HostManager:
             )
 
         async def handle_pi_proxy(request: web.Request) -> web.StreamResponse:
+            pi_tunnel_sup = self.supervisors.get("pi-tunnel")
+            if pi_tunnel_sup is not None and pi_tunnel_sup.spec.enabled:
+                return web.json_response({"error": "not_found"}, status=404)
             pi_sup = self.supervisors.get("pi")
             if pi_sup is None or not pi_sup.spec.enabled:
                 return web.json_response({"error": "pi_bridge_disabled"}, status=503)

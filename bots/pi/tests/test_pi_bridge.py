@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -15,11 +15,23 @@ import discord
 from aiohttp import web
 from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
-from pi_bridge.config import PiBridgeConfig
-from pi_bridge.discord_client import PiDiscordBot, build_pi_intents
+from pi_bridge.config import DEFAULT_OWNER_USER_IDS, PiBridgeConfig
+from pi_bridge.discord_client import PiDiscordBot, _is_obvious_question, build_pi_intents
 from pi_bridge.mcp_server import PiMcpServer
 from pi_bridge.runtime import create_standalone_app, is_cohost_env_enabled, maybe_attach_cohosted_bridge
-from pi_bridge.storage import MuteRule, RateLimitRule, SqliteBridgeStore, utc_now
+from pi_bridge.storage import (
+    DebounceConfig,
+    InboundEventRule,
+    MuteRule,
+    PostgresBridgeStore,
+    RateLimitRule,
+    SqliteBridgeStore,
+    SubscriptionRecord,
+    canonical_json,
+    compute_rule_id,
+    compute_subscription_id,
+    utc_now,
+)
 from pi_bridge.webhook import WebhookDeliveryClient, is_public_ip, validate_callback_url
 
 
@@ -47,6 +59,38 @@ class ConfigAndSsrfTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 PiBridgeConfig.from_env(load_dotenv=False)
             self.assertIn("PI_DISCORD_TOKEN", str(ctx.exception))
+
+    def test_minimal_standalone_defaults(self) -> None:
+        env = {
+            "PI_DISCORD_TOKEN": "pi-token",
+            "PI_MCP_AUTH_TOKEN": "pi-auth",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = PiBridgeConfig.from_env(load_dotenv=False)
+            self.assertTrue(cfg.writes_enabled)
+            self.assertFalse(cfg.admin_enabled)
+            self.assertTrue(cfg.allow_owner_dms)
+            self.assertEqual(cfg.owner_user_ids, DEFAULT_OWNER_USER_IDS)
+            self.assertEqual(cfg.allowed_guild_ids, frozenset())
+            self.assertEqual(cfg.allowed_channel_ids, frozenset())
+            self.assertIsNone(cfg.database_url)
+            self.assertIsNone(cfg.volatile_max_subscription_ttl_ms)
+
+        with patch.dict(os.environ, {**env, "PI_HOSTED_VOLATILE_STORAGE": "1"}, clear=True):
+            cfg_vol = PiBridgeConfig.from_env(load_dotenv=False)
+            self.assertEqual(cfg_vol.volatile_max_subscription_ttl_ms, 15 * 60 * 1000)
+
+        with patch.dict(
+            os.environ,
+            {**env, "PI_HOSTED_VOLATILE_STORAGE": "1", "PI_DATABASE_URL": "postgresql://pi"},
+            clear=True,
+        ):
+            cfg_pg = PiBridgeConfig.from_env(load_dotenv=False)
+            self.assertIsNone(cfg_pg.volatile_max_subscription_ttl_ms)
+
+        with patch.dict(os.environ, {**env, "PI_WRITES_ENABLED": "false"}, clear=True):
+            cfg_ro = PiBridgeConfig.from_env(load_dotenv=False)
+            self.assertFalse(cfg_ro.writes_enabled)
 
     def test_cohost_default_off(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -267,14 +311,17 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
         # Simulate Discord gateway mention & ping-suppressed reply
         channel = MagicMock(spec=discord.TextChannel)
         channel.id = 222
-        channel.guild = SimpleNamespace(id=111)
+        channel.guild = SimpleNamespace(id=111, me=SimpleNamespace(id=777))
+        channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, read_message_history=True, send_messages=True)
+        )
 
-        # 1) Direct mention
+        # 1) Direct mention by configured owner (999)
         msg_mention = SimpleNamespace(
             id=1001,
             channel=channel,
             guild=channel.guild,
-            author=SimpleNamespace(id=42, bot=False, __str__=lambda self: "alice#0001"),
+            author=SimpleNamespace(id=999, bot=False, __str__=lambda self: "owner#0001"),
             webhook_id=None,
             mentions=[self.bot.user],
             reference=None,
@@ -292,7 +339,16 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
         self.assertTrue(_verify_std_webhook(secret_v2, hdrs, body))
         self.assertEqual(evt["data"]["trigger_type"], "mention")
 
-        # 2) Reply to bot message WITH PING SUPPRESSED (mentions=[], reference.resolved=None -> fetch_message)
+        # 2) Reply to bot message WITH PING SUPPRESSED when allowed by channel reply rule
+        await self.store.upsert_inbound_rule(
+            InboundEventRule(
+                rule_id=compute_rule_id("allow", "222", None, "reply"),
+                mode="allow",
+                channel_id="222",
+                author_id=None,
+                event_type="reply",
+            )
+        )
         channel.fetch_message = AsyncMock(
             return_value=SimpleNamespace(id=900, author=SimpleNamespace(id=777))
         )
@@ -422,7 +478,10 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
 
         channel = MagicMock(spec=discord.TextChannel)
         channel.id = 222
-        channel.guild = SimpleNamespace(id=111)
+        channel.guild = SimpleNamespace(id=111, me=SimpleNamespace(id=777))
+        channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, read_message_history=True, send_messages=True)
+        )
         sent_msg = SimpleNamespace(
             id=5001,
             channel=channel,
@@ -458,8 +517,54 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
         self.assertFalse(allowed_mentions.roles)
         self.assertTrue(allowed_mentions.users)
 
-        # Role outside PI_MANAGEABLE_ROLE_IDS must still be rejected
-        role_resp = await self.client.post(
+        # Update test_writes_enabled_disables_mass_mentions_and_enforces_native_role_hierarchy
+        # Role at or above bot's top_role must be rejected by Discord hierarchy
+        bot_top_role = SimpleNamespace(position=5, id=400, __le__=lambda self, other: self.position <= other.position)
+        high_role = SimpleNamespace(
+            id=555,
+            name="Admin",
+            position=5,
+            managed=False,
+            is_default=lambda: False,
+            permissions=discord.Permissions(manage_roles=True),
+        )
+        lower_role = SimpleNamespace(
+            id=556,
+            name="Helper",
+            position=2,
+            managed=False,
+            is_default=lambda: False,
+            permissions=discord.Permissions(send_messages=True),
+        )
+        managed_role = SimpleNamespace(
+            id=557,
+            name="BotManaged",
+            position=1,
+            managed=True,
+            is_default=lambda: False,
+            permissions=discord.Permissions.none(),
+        )
+        target_member = SimpleNamespace(
+            id=42,
+            bot=False,
+            add_roles=AsyncMock(),
+            remove_roles=AsyncMock(),
+        )
+        guild = SimpleNamespace(
+            id=111,
+            owner_id=999,
+            me=SimpleNamespace(
+                id=777,
+                top_role=bot_top_role,
+                guild_permissions=discord.Permissions(manage_roles=True),
+            ),
+            get_role=lambda rid: {555: high_role, 556: lower_role, 557: managed_role}.get(rid),
+            get_member=lambda uid: target_member if uid == 42 else None,
+        )
+        self.bot.get_guild = MagicMock(return_value=guild)
+
+        # High role rejected by hierarchy
+        high_resp = await self.client.post(
             "/mcp",
             headers=self._auth_headers(),
             json={
@@ -468,36 +573,16 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "discord_manage_member_role",
-                    "arguments": {
-                        "guild_id": "111",
-                        "user_id": "42",
-                        "role_id": "999",
-                        "action": "add",
-                    },
+                    "arguments": {"guild_id": "111", "user_id": "42", "role_id": "555", "action": "add"},
                 },
             },
         )
-        role_data = await role_resp.json()
-        self.assertTrue(role_data["result"]["isError"])
-        self.assertIn("PI_MANAGEABLE_ROLE_IDS", role_data["result"]["content"][0]["text"])
+        high_data = await high_resp.json()
+        self.assertTrue(high_data["result"]["isError"])
+        self.assertIn("highest role", high_data["result"]["content"][0]["text"])
 
-        # Privileged role (e.g. manage_roles) must be rejected even if listed in PI_MANAGEABLE_ROLE_IDS
-        priv_role = SimpleNamespace(
-            id=555,
-            managed=False,
-            is_default=lambda: False,
-            permissions=SimpleNamespace(
-                administrator=False,
-                manage_guild=False,
-                manage_roles=True,
-                manage_webhooks=False,
-                ban_members=False,
-                kick_members=False,
-            ),
-        )
-        guild = SimpleNamespace(id=111, get_role=lambda rid: priv_role if rid == 555 else None)
-        self.bot.get_guild = MagicMock(return_value=guild)
-        priv_resp = await self.client.post(
+        # Managed role rejected
+        managed_resp = await self.client.post(
             "/mcp",
             headers=self._auth_headers(),
             json={
@@ -506,23 +591,38 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
                 "method": "tools/call",
                 "params": {
                     "name": "discord_manage_member_role",
-                    "arguments": {
-                        "guild_id": "111",
-                        "user_id": "42",
-                        "role_id": "555",
-                        "action": "add",
-                    },
+                    "arguments": {"guild_id": "111", "user_id": "42", "role_id": "557", "action": "add"},
                 },
             },
         )
-        priv_data = await priv_resp.json()
-        self.assertTrue(priv_data["result"]["isError"])
-        self.assertIn("elevated", priv_data["result"]["content"][0]["text"])
+        self.assertTrue((await managed_resp.json())["result"]["isError"])
+
+        # Lower role succeeds natively without PI_ADMIN_ENABLED or PI_MANAGEABLE_ROLE_IDS
+        self.bot.config = replace(self.config, writes_enabled=True, admin_enabled=False, manageable_role_ids=frozenset())
+        self.mcp_server.config = self.bot.config
+        ok_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_manage_member_role",
+                    "arguments": {"guild_id": "111", "user_id": "42", "role_id": "556", "action": "add"},
+                },
+            },
+        )
+        self.assertFalse((await ok_resp.json())["result"]["isError"])
+        target_member.add_roles.assert_awaited_once()
 
     async def test_cross_channel_reply_reference_blocked(self) -> None:
         channel = MagicMock(spec=discord.TextChannel)
         channel.id = 222
-        channel.guild = SimpleNamespace(id=111)
+        channel.guild = SimpleNamespace(id=111, me=SimpleNamespace(id=777))
+        channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, read_message_history=True, send_messages=True)
+        )
         channel.fetch_message = AsyncMock(
             return_value=SimpleNamespace(id=900, author=SimpleNamespace(id=777))
         )
@@ -540,6 +640,1068 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
         )
         await self.bot.on_message(cross_ref_msg)
         channel.fetch_message.assert_not_called()
+
+    async def test_discord_permissions_boundary_without_allowlists(self) -> None:
+        # Remove explicit allowlists and enable default writes; Discord permissions must govern access.
+        self.bot.config = replace(
+            self.config,
+            allowed_guild_ids=frozenset(),
+            allowed_channel_ids=frozenset(),
+            allow_owner_dms=False,
+            owner_user_ids=frozenset(),
+            writes_enabled=True,
+        )
+        self.mcp_server.config = self.bot.config
+
+        me = SimpleNamespace(id=777)
+        guild = SimpleNamespace(id=111, name="Test Guild", me=me)
+
+        # Channel 223: readable, but NOT sendable
+        ro_channel = MagicMock(spec=discord.TextChannel)
+        ro_channel.id = 223
+        ro_channel.name = "announcements"
+        ro_channel.type = discord.ChannelType.text
+        ro_channel.topic = None
+        ro_channel.position = 0
+        ro_channel.category_id = None
+        ro_channel.guild = guild
+        ro_channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, read_message_history=True, send_messages=False)
+        )
+
+        async def _empty_history(**_kwargs):
+            if False:
+                yield None
+
+        ro_channel.history = MagicMock(return_value=_empty_history())
+
+        # Channel 224: hidden (view_channel=False)
+        hidden_channel = MagicMock(spec=discord.TextChannel)
+        hidden_channel.id = 224
+        hidden_channel.name = "mod-only"
+        hidden_channel.type = discord.ChannelType.text
+        hidden_channel.guild = guild
+        hidden_channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=False, read_message_history=False, send_messages=False)
+        )
+
+        # Private thread: must be excluded fail-closed
+        private_thread = MagicMock(spec=discord.Thread)
+        private_thread.id = 225
+        private_thread.guild = guild
+
+        guild.channels = [ro_channel, hidden_channel]
+        guild.system_channel = hidden_channel
+        guild.rules_channel = ro_channel
+        guild.description = None
+        guild.verification_level = "low"
+        guild.preferred_locale = "en-US"
+        guild.afk_timeout = 300
+
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.bot.get_channel = MagicMock(
+            side_effect=lambda cid: {223: ro_channel, 224: hidden_channel, 225: private_thread}.get(cid)
+        )
+
+        # list_channels only returns visible text channel (223)
+        list_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "discord_list_channels", "arguments": {"guild_id": "111"}}},
+        )
+        list_payload = json.loads((await list_resp.json())["result"]["content"][0]["text"])
+        self.assertEqual([c["channel_id"] for c in list_payload["channels"]], ["223"])
+
+        # guild_settings hides inaccessible system_channel_id while keeping visible rules_channel_id
+        gset_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "discord_get_guild_settings", "arguments": {"guild_id": "111"}}},
+        )
+        gset_payload = json.loads((await gset_resp.json())["result"]["content"][0]["text"])
+        self.assertIsNone(gset_payload["system_channel_id"])
+        self.assertEqual(gset_payload["rules_channel_id"], "223")
+
+        # Batch read succeeds on 223, fails on hidden 224, fails on private thread 225
+        ok_read = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "discord_get_messages", "arguments": {"channel_id": "223"}}},
+        )
+        self.assertFalse((await ok_read.json())["result"]["isError"])
+
+        for req_id, cid in ((23, "224"), (24, "225")):
+            denied = await self.client.post(
+                "/mcp",
+                headers=self._auth_headers(),
+                json={"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "discord_get_messages", "arguments": {"channel_id": cid}}},
+            )
+            self.assertTrue((await denied.json())["result"]["isError"])
+
+        # Send fails on read-only channel 223
+        send_ro = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "discord_send_message", "arguments": {"channel_id": "223", "content": "hi"}}},
+        )
+        self.assertTrue((await send_ro.json())["result"]["isError"])
+
+        # Events from hidden channel 224, private thread 225, and DMs (even with empty allowlists) are dropped
+        self.received_webhooks.clear()
+        for ch in (hidden_channel, private_thread):
+            await self.bot.on_message(
+                SimpleNamespace(
+                    id=3001,
+                    channel=ch,
+                    guild=guild,
+                    author=SimpleNamespace(id=42, bot=False),
+                    webhook_id=None,
+                    mentions=[self.bot.user],
+                    reference=None,
+                    content="<@777> ping",
+                    attachments=[],
+                    jump_url="",
+                )
+            )
+        dm_channel = MagicMock(spec=discord.DMChannel)
+        dm_channel.id = 9999
+        await self.bot.on_message(
+            SimpleNamespace(
+                id=3002,
+                channel=dm_channel,
+                guild=None,
+                author=SimpleNamespace(id=42, bot=False),
+                webhook_id=None,
+                mentions=[],
+                reference=None,
+                content="dm ping",
+                attachments=[],
+                jump_url="",
+            )
+        )
+        self.assertEqual(len(self.received_webhooks), 0)
+
+    async def test_hosted_volatile_caps_null_and_long_ttl_and_restores_on_repeat_subscribe(self) -> None:
+        self.mcp_server.config = replace(
+            self.config,
+            database_url=None,
+            volatile_max_subscription_ttl_ms=15 * 60 * 1000,
+        )
+        secret = _make_whsec()
+        # 1) null ttlMs -> finite refreshBefore <= 15 minutes
+        before = utc_now()
+        resp_null = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "events/subscribe",
+                "params": {
+                    "name": "discord.message.received",
+                    "arguments": {"channel_id": "222"},
+                    "ttlMs": None,
+                    "delivery": {"mode": "webhook", "url": self.callback_url, "secret": secret},
+                },
+            },
+        )
+        res_null = (await resp_null.json())["result"]
+        sub_id = res_null["id"]
+        self.assertIsNotNone(res_null["refreshBefore"])
+        refresh_dt = datetime.fromisoformat(res_null["refreshBefore"].replace("Z", "+00:00"))
+        self.assertLessEqual(refresh_dt, before + timedelta(minutes=15, seconds=5))
+        self.assertGreater(refresh_dt, before)
+
+        # 2) long ttlMs (24h) -> capped at 15 minutes
+        resp_long = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "events/subscribe",
+                "params": {
+                    "name": "discord.message.received",
+                    "arguments": {"channel_id": "222"},
+                    "ttlMs": 24 * 60 * 60 * 1000,
+                    "delivery": {"mode": "webhook", "url": self.callback_url, "secret": secret},
+                },
+            },
+        )
+        res_long = (await resp_long.json())["result"]
+        refresh_long = datetime.fromisoformat(res_long["refreshBefore"].replace("Z", "+00:00"))
+        self.assertLessEqual(refresh_long, utc_now() + timedelta(minutes=15, seconds=5))
+
+        # 3) Simulate fresh volatile state (ephemeral SQLite wiped) + repeat subscribe restores same ID
+        await self.store.close()
+        fresh_store = SqliteBridgeStore(":memory:")
+        await fresh_store.connect()
+        self.store = fresh_store
+        self.mcp_server.store = fresh_store
+
+        resp_restore = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "events/subscribe",
+                "params": {
+                    "name": "discord.message.received",
+                    "arguments": {"channel_id": "222"},
+                    "ttlMs": None,
+                    "delivery": {"mode": "webhook", "url": self.callback_url, "secret": secret},
+                },
+            },
+        )
+        res_restore = (await resp_restore.json())["result"]
+        self.assertEqual(res_restore["id"], sub_id)
+        active = await fresh_store.list_active_subscriptions("discord.message.received")
+        self.assertEqual([s.id for s in active], [sub_id])
+
+    async def test_edit_and_delete_message_permissions_and_safety(self) -> None:
+        self.bot.config = replace(self.config, writes_enabled=True)
+        self.mcp_server.config = self.bot.config
+
+        guild = SimpleNamespace(id=111, me=SimpleNamespace(id=777))
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 222
+        channel.guild = guild
+        channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(
+                view_channel=True, read_message_history=True, send_messages=True, manage_messages=False
+            )
+        )
+
+        own_msg = SimpleNamespace(
+            id=6001,
+            channel=channel,
+            guild=guild,
+            author=SimpleNamespace(id=777, bot=True, __str__=lambda self: "pi-bot#0001"),
+            created_at=utc_now(),
+            reference=None,
+            content="old",
+            attachments=[],
+            jump_url="https://discord.com/channels/111/222/6001",
+            edit=AsyncMock(
+                return_value=SimpleNamespace(
+                    id=6001,
+                    channel=channel,
+                    guild=guild,
+                    author=SimpleNamespace(id=777, bot=True, __str__=lambda self: "pi-bot#0001"),
+                    created_at=utc_now(),
+                    reference=None,
+                    content="new @everyone",
+                    attachments=[],
+                    jump_url="https://discord.com/channels/111/222/6001",
+                )
+            ),
+            delete=AsyncMock(),
+        )
+        other_msg = SimpleNamespace(
+            id=6002,
+            channel=channel,
+            guild=guild,
+            author=SimpleNamespace(id=42, bot=False, __str__=lambda self: "alice#0001"),
+            created_at=utc_now(),
+            reference=None,
+            content="user msg",
+            attachments=[],
+            jump_url="https://discord.com/channels/111/222/6002",
+            edit=AsyncMock(),
+            delete=AsyncMock(),
+        )
+        channel.fetch_message = AsyncMock(
+            side_effect=lambda mid: {6001: own_msg, 6002: other_msg}[mid]
+        )
+        self.bot.get_channel = MagicMock(return_value=channel)
+
+        # Edit own message succeeds with mass-mention blocking
+        edit_ok = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_edit_message",
+                    "arguments": {"channel_id": "222", "message_id": "6001", "content": "new @everyone"},
+                },
+            },
+        )
+        self.assertFalse((await edit_ok.json())["result"]["isError"])
+        _, kwargs = own_msg.edit.call_args
+        self.assertFalse(kwargs["allowed_mentions"].everyone)
+        self.assertFalse(kwargs["allowed_mentions"].roles)
+
+        # Edit another user's message rejected
+        edit_other = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_edit_message",
+                    "arguments": {"channel_id": "222", "message_id": "6002", "content": "hacked"},
+                },
+            },
+        )
+        self.assertTrue((await edit_other.json())["result"]["isError"])
+
+        # Delete own message succeeds without manage_messages
+        del_own = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {"name": "discord_delete_message", "arguments": {"channel_id": "222", "message_id": "6001"}},
+            },
+        )
+        self.assertFalse((await del_own.json())["result"]["isError"])
+        own_msg.delete.assert_awaited_once()
+
+        # Delete other user's message rejected when manage_messages=False, succeeds when True
+        del_other_denied = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {"name": "discord_delete_message", "arguments": {"channel_id": "222", "message_id": "6002"}},
+            },
+        )
+        self.assertTrue((await del_other_denied.json())["result"]["isError"])
+
+        channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(
+                view_channel=True, read_message_history=True, send_messages=True, manage_messages=True
+            )
+        )
+        del_other_ok = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {"name": "discord_delete_message", "arguments": {"channel_id": "222", "message_id": "6002"}},
+            },
+        )
+        self.assertFalse((await del_other_ok.json())["result"]["isError"])
+        other_msg.delete.assert_awaited_once()
+
+    async def test_create_and_edit_role_with_native_permissions_and_guards(self) -> None:
+        self.bot.config = replace(self.config, writes_enabled=True)
+        self.mcp_server.config = self.bot.config
+
+        bot_top = SimpleNamespace(position=10, id=400, __le__=lambda self, other: self.position <= other.position)
+        existing_role = SimpleNamespace(
+            id=556,
+            name="Member",
+            position=2,
+            color=discord.Color(0x000000),
+            hoist=False,
+            mentionable=False,
+            managed=False,
+            is_default=lambda: False,
+            permissions=discord.Permissions(view_channel=True, read_message_history=True),
+            edit=AsyncMock(return_value=None),
+        )
+        created_role = SimpleNamespace(
+            id=558,
+            name="Raider",
+            position=3,
+            color=discord.Color(0x3498DB),
+            hoist=True,
+            mentionable=False,
+            managed=False,
+            permissions=discord.Permissions(send_messages=True),
+        )
+        guild = SimpleNamespace(
+            id=111,
+            owner_id=999,
+            me=SimpleNamespace(
+                id=777,
+                top_role=bot_top,
+                guild_permissions=discord.Permissions(manage_roles=True, send_messages=True, embed_links=True),
+            ),
+            get_role=lambda rid: existing_role if rid == 556 else None,
+            create_role=AsyncMock(return_value=created_role),
+        )
+        self.bot.get_guild = MagicMock(return_value=guild)
+
+        # Create role with valid flags
+        cr_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_create_role",
+                    "arguments": {
+                        "guild_id": "111",
+                        "name": "Raider",
+                        "color": "#3498db",
+                        "hoist": True,
+                        "permissions": {"send_messages": True},
+                    },
+                },
+            },
+        )
+        self.assertFalse((await cr_resp.json())["result"]["isError"])
+        guild.create_role.assert_awaited_once()
+
+        # Unknown permission flag rejected
+        bad_flag = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 46,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_create_role",
+                    "arguments": {"guild_id": "111", "name": "Bad", "permissions": {"nonexistent_perm": True}},
+                },
+            },
+        )
+        self.assertTrue((await bad_flag.json())["result"]["isError"])
+
+        # Privilege escalation (granting ban_members when bot lacks it) rejected
+        esc_flag = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 47,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_create_role",
+                    "arguments": {"guild_id": "111", "name": "Esc", "permissions": {"ban_members": True}},
+                },
+            },
+        )
+        self.assertTrue((await esc_flag.json())["result"]["isError"])
+
+        # Edit role merges permissions while preserving existing view_channel & read_message_history
+        ed_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 48,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_edit_role",
+                    "arguments": {"guild_id": "111", "role_id": "556", "permissions": {"embed_links": True}},
+                },
+            },
+        )
+        self.assertFalse((await ed_resp.json())["result"]["isError"])
+        _, edit_kwargs = existing_role.edit.call_args
+        merged_perms = edit_kwargs["permissions"]
+        self.assertTrue(merged_perms.view_channel)
+        self.assertTrue(merged_perms.read_message_history)
+        self.assertTrue(merged_perms.embed_links)
+
+    async def test_channel_category_create_edit_move_and_overwrites_plus_introspection(self) -> None:
+        self.bot.config = replace(
+            self.config,
+            allowed_guild_ids=frozenset(),
+            allowed_channel_ids=frozenset(),
+            writes_enabled=True,
+        )
+        self.mcp_server.config = self.bot.config
+
+        me = SimpleNamespace(
+            id=777,
+            guild_permissions=discord.Permissions(manage_channels=True, manage_roles=True),
+        )
+        cat = MagicMock(spec=discord.CategoryChannel)
+        cat.id = 300
+        cat.name = "Ops"
+        cat.type = discord.ChannelType.category
+        cat.position = 1
+        cat.category_id = None
+
+        text_ch = MagicMock(spec=discord.TextChannel)
+        text_ch.id = 222
+        text_ch.name = "general"
+        text_ch.type = discord.ChannelType.text
+        text_ch.topic = "chat"
+        text_ch.position = 0
+        text_ch.category_id = None
+        text_ch.nsfw = False
+        text_ch.slowmode_delay = 0
+        text_ch.edit = AsyncMock()
+        existing_overwrite = discord.PermissionOverwrite(view_channel=True)
+        text_ch.overwrites_for = MagicMock(return_value=existing_overwrite)
+        text_ch.set_permissions = AsyncMock()
+
+        role_target = SimpleNamespace(id=556, name="Member")
+        guild = SimpleNamespace(
+            id=111,
+            me=me,
+            channels=[cat, text_ch],
+            get_channel=lambda cid: {300: cat, 222: text_ch}.get(cid),
+            get_role=lambda rid: role_target if rid == 556 else None,
+            create_category=AsyncMock(return_value=cat),
+            create_text_channel=AsyncMock(return_value=text_ch),
+        )
+        cat.guild = guild
+        cat.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, manage_channels=True, manage_roles=True)
+        )
+        text_ch.guild = guild
+        text_ch.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, manage_channels=True, manage_roles=True)
+        )
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: {300: cat, 222: text_ch}.get(cid))
+
+        # Create category + text channel
+        ccat = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 49,
+                "method": "tools/call",
+                "params": {"name": "discord_create_channel", "arguments": {"guild_id": "111", "name": "Ops", "kind": "category"}},
+            },
+        )
+        self.assertFalse((await ccat.json())["result"]["isError"])
+        guild.create_category.assert_awaited_once()
+
+        # Move text channel into category
+        move = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {"name": "discord_edit_channel_metadata", "arguments": {"channel_id": "222", "category_id": "300"}},
+            },
+        )
+        self.assertFalse((await move.json())["result"]["isError"])
+        _, mv_kwargs = text_ch.edit.call_args
+        self.assertIs(mv_kwargs["category"], cat)
+
+        # Update channel permission overwrite preserving view_channel=True
+        perm_set = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "discord_set_channel_permissions",
+                    "arguments": {
+                        "channel_id": "222",
+                        "target_type": "role",
+                        "target_id": "556",
+                        "permissions": {"send_messages": False},
+                    },
+                },
+            },
+        )
+        self.assertFalse((await perm_set.json())["result"]["isError"])
+        _, ow_kwargs = text_ch.set_permissions.call_args
+        self.assertTrue(ow_kwargs["overwrite"].view_channel)
+        self.assertFalse(ow_kwargs["overwrite"].send_messages)
+
+        # Introspection: all write tools have readOnlyHint=False and no channel/server/role deletion tools exist
+        tools_resp = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 52, "method": "tools/list", "params": {}},
+        )
+        tools = {t["name"]: t for t in (await tools_resp.json())["result"]["tools"]}
+        for write_name in (
+            "discord_send_message",
+            "discord_edit_message",
+            "discord_delete_message",
+            "discord_create_role",
+            "discord_edit_role",
+            "discord_manage_member_role",
+            "discord_create_channel",
+            "discord_edit_channel_metadata",
+            "discord_set_channel_permissions",
+        ):
+            self.assertIn(write_name, tools)
+            self.assertFalse(tools[write_name]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools["discord_delete_message"]["annotations"]["destructiveHint"])
+        for forbidden in ("discord_delete_channel", "discord_delete_category", "discord_delete_guild", "discord_delete_role"):
+            self.assertNotIn(forbidden, tools)
+
+    async def test_owner_only_defaults_dm_reply_and_nonowner_blocking(self) -> None:
+        self.bot.config = replace(self.config, writes_enabled=True, allow_owner_dms=True, owner_user_ids=frozenset({999}))
+        self.mcp_server.config = self.bot.config
+
+        secret = _make_whsec()
+        await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "events/subscribe",
+                "params": {
+                    "name": "discord.message.received",
+                    "arguments": {},
+                    "delivery": {"mode": "webhook", "url": self.callback_url, "secret": secret},
+                },
+            },
+        )
+        self.received_webhooks.clear()
+
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id = 222
+        channel.guild = SimpleNamespace(id=111, me=SimpleNamespace(id=777))
+        channel.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, read_message_history=True, send_messages=True)
+        )
+
+        # Non-owner guild mention blocked by default
+        await self.bot.on_message(
+            SimpleNamespace(
+                id=7001,
+                channel=channel,
+                guild=channel.guild,
+                author=SimpleNamespace(id=42, bot=False, __str__=lambda s: "stranger#0001"),
+                webhook_id=None,
+                mentions=[self.bot.user],
+                reference=None,
+                content="<@777> hi",
+                attachments=[],
+                jump_url="",
+            )
+        )
+        self.assertEqual(len(self.received_webhooks), 0)
+
+        # Owner ordinary reply (no mention, no reply rule) blocked by default
+        await self.bot.on_message(
+            SimpleNamespace(
+                id=7002,
+                channel=channel,
+                guild=channel.guild,
+                author=SimpleNamespace(id=999, bot=False, __str__=lambda s: "owner#0001"),
+                webhook_id=None,
+                mentions=[],
+                reference=SimpleNamespace(
+                    message_id=900,
+                    resolved=SimpleNamespace(channel=channel, guild=channel.guild, author=SimpleNamespace(id=777)),
+                ),
+                content="ordinary reply",
+                attachments=[],
+                jump_url="",
+            )
+        )
+        self.assertEqual(len(self.received_webhooks), 0)
+
+        # Non-owner DM blocked
+        dm_stranger = MagicMock(spec=discord.DMChannel)
+        dm_stranger.id = 8881
+        await self.bot.on_message(
+            SimpleNamespace(
+                id=7003,
+                channel=dm_stranger,
+                guild=None,
+                author=SimpleNamespace(id=42, bot=False, __str__=lambda s: "stranger#0001"),
+                webhook_id=None,
+                mentions=[],
+                reference=None,
+                content="dm me",
+                attachments=[],
+                jump_url="",
+            )
+        )
+        self.assertEqual(len(self.received_webhooks), 0)
+
+        # Reply before verified owner DM fails closed
+        pre_reply = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 61, "method": "tools/call", "params": {"name": "discord_reply_owner_dm", "arguments": {"content": "hi"}}},
+        )
+        self.assertTrue((await pre_reply.json())["result"]["isError"])
+
+        # Owner 1:1 DM creates owner_dm event and unlocks discord_reply_owner_dm
+        dm_owner = MagicMock(spec=discord.DMChannel)
+        dm_owner.id = 8882
+        dm_owner.send = AsyncMock(
+            return_value=SimpleNamespace(
+                id=7010,
+                channel=dm_owner,
+                guild=None,
+                author=SimpleNamespace(id=777, bot=True, __str__=lambda s: "pi#0001"),
+                created_at=utc_now(),
+                reference=None,
+                content="ack",
+                attachments=[],
+                jump_url="",
+            )
+        )
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: dm_owner if cid == 8882 else None)
+
+        await self.bot.on_message(
+            SimpleNamespace(
+                id=7004,
+                channel=dm_owner,
+                guild=None,
+                author=SimpleNamespace(id=999, bot=False, __str__=lambda s: "owner#0001"),
+                webhook_id=None,
+                mentions=[],
+                reference=None,
+                content="hey pi",
+                attachments=[],
+                jump_url="",
+            )
+        )
+        self.assertEqual(len(self.received_webhooks), 1)
+        self.assertEqual(json.loads(self.received_webhooks[0][1])["data"]["trigger_type"], "owner_dm")
+
+        # Generic DM targeting (non-owner user_id) rejected
+        bad_dm = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 62, "method": "tools/call", "params": {"name": "discord_reply_owner_dm", "arguments": {"user_id": "42", "content": "spam"}}},
+        )
+        self.assertTrue((await bad_dm.json())["result"]["isError"])
+
+        # Verified owner DM reply succeeds
+        ok_dm = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 63, "method": "tools/call", "params": {"name": "discord_reply_owner_dm", "arguments": {"content": "ack"}}},
+        )
+        self.assertFalse((await ok_dm.json())["result"]["isError"])
+        dm_owner.send.assert_awaited_once()
+
+    async def test_inbound_override_rules_expiry_mute_and_question_detection(self) -> None:
+        self.assertTrue(_is_obvious_question("what time is war?"))
+        self.assertTrue(_is_obvious_question("anyone around"))
+        self.assertFalse(_is_obvious_question("see https://example.com?a=1"))
+        self.assertFalse(_is_obvious_question("just chatting here"))
+
+        self.bot.config = replace(self.config, allowed_guild_ids=frozenset(), allowed_channel_ids=frozenset(), owner_user_ids=frozenset({999}))
+        self.mcp_server.config = self.bot.config
+        await self.store.set_debounce_config(DebounceConfig(sender_cooldown_seconds=0, channel_max_per_minute=20))
+
+        secret = _make_whsec()
+        await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "events/subscribe",
+                "params": {
+                    "name": "discord.message.received",
+                    "arguments": {},
+                    "delivery": {"mode": "webhook", "url": self.callback_url, "secret": secret},
+                },
+            },
+        )
+        self.received_webhooks.clear()
+
+        guild = SimpleNamespace(id=111, me=SimpleNamespace(id=777))
+        ch1 = MagicMock(spec=discord.TextChannel)
+        ch1.id = 222
+        ch1.guild = guild
+        ch1.permissions_for = MagicMock(return_value=discord.Permissions(view_channel=True, read_message_history=True))
+        ch2 = MagicMock(spec=discord.TextChannel)
+        ch2.id = 223
+        ch2.guild = guild
+        ch2.permissions_for = MagicMock(return_value=discord.Permissions(view_channel=True, read_message_history=True))
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: {222: ch1, 223: ch2}.get(cid))
+
+        # Catch-all rule (no channel_id and no author_id) must be rejected
+        catch_all = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 71, "method": "tools/call", "params": {"name": "discord_set_event_rule", "arguments": {"mode": "allow"}}},
+        )
+        self.assertTrue((await catch_all.json())["result"]["isError"])
+
+        # Sender-only 7-day allow ("listen to @user as well for 7 days")
+        set_sender = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={
+                "jsonrpc": "2.0",
+                "id": 72,
+                "method": "tools/call",
+                "params": {"name": "discord_set_event_rule", "arguments": {"mode": "allow", "author_id": "42", "ttl_seconds": 7 * 86400}},
+            },
+        )
+        sender_rule = json.loads((await set_sender.json())["result"]["content"][0]["text"])["rule"]
+        self.assertEqual(sender_rule["event_type"], "mention")
+        self.assertIsNone(sender_rule["channel_id"])
+
+        # User 42 @mention works across both ch1 and ch2, but chatter and DMs from 42 stay blocked
+        await self.bot.on_message(
+            SimpleNamespace(id=8001, channel=ch1, guild=guild, author=SimpleNamespace(id=42, bot=False), webhook_id=None, mentions=[self.bot.user], reference=None, content="<@777> ping1", attachments=[], jump_url="")
+        )
+        await self.bot.on_message(
+            SimpleNamespace(id=8002, channel=ch2, guild=guild, author=SimpleNamespace(id=42, bot=False), webhook_id=None, mentions=[self.bot.user], reference=None, content="<@777> ping2", attachments=[], jump_url="")
+        )
+        await self.bot.on_message(
+            SimpleNamespace(id=8003, channel=ch1, guild=guild, author=SimpleNamespace(id=42, bot=False), webhook_id=None, mentions=[], reference=None, content="ordinary chatter", attachments=[], jump_url="")
+        )
+        self.assertEqual(len(self.received_webhooks), 2)
+
+        # Mute rule overrides allow rule AND owner default
+        await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 73, "method": "tools/call", "params": {"name": "discord_set_event_rule", "arguments": {"mode": "mute", "author_id": "42", "event_type": "*"}}},
+        )
+        await self.bot.on_message(
+            SimpleNamespace(id=8004, channel=ch1, guild=guild, author=SimpleNamespace(id=42, bot=False), webhook_id=None, mentions=[self.bot.user], reference=None, content="<@777> muted", attachments=[], jump_url="")
+        )
+        self.assertEqual(len(self.received_webhooks), 2)
+
+        # Expired rule fails closed
+        await self.store.upsert_inbound_rule(
+            InboundEventRule(
+                rule_id="rule_expired",
+                mode="allow",
+                channel_id="222",
+                author_id="44",
+                event_type="question",
+                expires_at=utc_now() - timedelta(seconds=10),
+            )
+        )
+        await self.bot.on_message(
+            SimpleNamespace(id=8005, channel=ch1, guild=guild, author=SimpleNamespace(id=44, bot=False), webhook_id=None, mentions=[], reference=None, content="anyone here?", attachments=[], jump_url="")
+        )
+        self.assertEqual(len(self.received_webhooks), 2)
+
+        # Active question rule allows obvious questions
+        await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 74, "method": "tools/call", "params": {"name": "discord_set_event_rule", "arguments": {"mode": "allow", "channel_id": "222", "event_type": "question"}}},
+        )
+        await self.bot.on_message(
+            SimpleNamespace(id=8006, channel=ch1, guild=guild, author=SimpleNamespace(id=44, bot=False), webhook_id=None, mentions=[], reference=None, content="what time is war?", attachments=[], jump_url="")
+        )
+        self.assertEqual(len(self.received_webhooks), 3)
+
+    async def test_debounce_cooldown_channel_cap_and_owner_dm_isolation(self) -> None:
+        cfg = await self.store.get_debounce_config()
+        self.assertEqual(cfg.sender_cooldown_seconds, 30)
+        self.assertEqual(cfg.channel_max_per_minute, 6)
+
+        t0 = utc_now()
+        self.assertEqual(await self.store.check_and_record_dispatch("999", "222", is_dm=False, now=t0), (True, None))
+        self.assertEqual(
+            await self.store.check_and_record_dispatch("999", "222", is_dm=False, now=t0 + timedelta(seconds=10)),
+            (False, "sender_cooldown"),
+        )
+        self.assertEqual(
+            await self.store.check_and_record_dispatch("999", "8882", is_dm=True, now=t0 + timedelta(seconds=10)),
+            (True, None),
+        )
+        for idx in range(5):
+            self.assertEqual(
+                await self.store.check_and_record_dispatch(str(100 + idx), "222", is_dm=False, now=t0 + timedelta(seconds=idx + 1)),
+                (True, None),
+            )
+        self.assertEqual(
+            await self.store.check_and_record_dispatch("200", "222", is_dm=False, now=t0 + timedelta(seconds=20)),
+            (False, "channel_rate_cap"),
+        )
+
+        set_deb = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 80, "method": "tools/call", "params": {"name": "discord_set_debounce_config", "arguments": {"sender_cooldown_seconds": 15, "channel_max_per_minute": 10}}},
+        )
+        self.assertFalse((await set_deb.json())["result"]["isError"])
+        got_deb = await self.client.post(
+            "/mcp",
+            headers=self._auth_headers(),
+            json={"jsonrpc": "2.0", "id": 81, "method": "tools/call", "params": {"name": "discord_get_debounce_config", "arguments": {}}},
+        )
+        deb_payload = json.loads((await got_deb.json())["result"]["content"][0]["text"])
+        self.assertEqual(deb_payload["sender_cooldown_seconds"], 15)
+        self.assertEqual(deb_payload["channel_max_per_minute"], 10)
+
+    async def test_postgres_single_table_store_idempotency_crud_expiry_and_caching(self) -> None:
+        executed_sql: list[str] = []
+        state_rows: dict[tuple[str, str], dict[str, object]] = {}
+
+        class FakeConn:
+            async def execute(self, sql: str, *args: object) -> str:
+                executed_sql.append(sql)
+                if "CREATE SCHEMA IF NOT EXISTS pi_bridge" in sql:
+                    return "CREATE TABLE"
+                if "INSERT INTO pi_bridge.state" in sql:
+                    if "'subscription'" in sql:
+                        kind, key, payload, expires = "subscription", str(args[0]), str(args[1]), args[2]
+                    elif "'verification'" in sql:
+                        kind, key, payload, expires = "verification", str(args[0]), str(args[1]), args[2]
+                    elif "'inbound_rule'" in sql:
+                        kind, key, payload, expires = "inbound_rule", str(args[0]), str(args[1]), args[2]
+                    elif "'debounce'" in sql:
+                        kind, key, payload, expires = "debounce", "default", str(args[0]), None
+                    elif "'owner_dm'" in sql:
+                        kind, key, payload, expires = "owner_dm", str(args[0]), str(args[1]), None
+                    else:
+                        raise AssertionError(f"Unexpected INSERT SQL: {sql}")
+                    state_rows[(kind, key)] = {
+                        "record_key": key,
+                        "payload_json": payload,
+                        "expires_at": expires,
+                    }
+                    return "INSERT 0 1"
+                if "DELETE FROM pi_bridge.state" in sql:
+                    kind = "subscription" if "'subscription'" in sql else "inbound_rule"
+                    existed = state_rows.pop((kind, str(args[0])), None) is not None
+                    return "DELETE 1" if existed else "DELETE 0"
+                raise AssertionError(f"Unexpected execute SQL: {sql}")
+
+            async def fetchrow(self, sql: str, *args: object):
+                executed_sql.append(sql)
+                if "kind = 'subscription'" in sql:
+                    return state_rows.get(("subscription", str(args[0])))
+                if "kind = 'verification'" in sql:
+                    return state_rows.get(("verification", str(args[0])))
+                if "kind = 'debounce'" in sql:
+                    return state_rows.get(("debounce", "default"))
+                if "kind = 'owner_dm'" in sql:
+                    return state_rows.get(("owner_dm", str(args[0])))
+                raise AssertionError(f"Unexpected fetchrow SQL: {sql}")
+
+            async def fetch(self, sql: str, *args: object):
+                executed_sql.append(sql)
+                if "kind = 'subscription'" in sql:
+                    now = args[0]
+                    return [
+                        row
+                        for (k, _), row in state_rows.items()
+                        if k == "subscription" and (row["expires_at"] is None or row["expires_at"] > now)  # type: ignore[operator]
+                    ]
+                if "kind = 'inbound_rule'" in sql:
+                    return [row for (k, _), row in state_rows.items() if k == "inbound_rule"]
+                raise AssertionError(f"Unexpected fetch SQL: {sql}")
+
+        class FakeAcquire:
+            async def __aenter__(self) -> FakeConn:
+                return FakeConn()
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+        class FakePool:
+            def acquire(self) -> FakeAcquire:
+                return FakeAcquire()
+
+            async def close(self) -> None:
+                return None
+
+        create_pool_calls: list[dict[str, object]] = []
+
+        async def fake_create_pool(dsn: str, **kwargs: object) -> FakePool:
+            create_pool_calls.append({"dsn": dsn, **kwargs})
+            return FakePool()
+
+        fake_asyncpg = SimpleNamespace(create_pool=fake_create_pool)
+        store = PostgresBridgeStore("postgresql://pak-shared/db")
+        with patch.dict("sys.modules", {"asyncpg": fake_asyncpg}):
+            await store.connect()
+            await store.connect()  # idempotent second startup
+
+        self.assertEqual(create_pool_calls[-1]["min_size"], 0)
+        self.assertEqual(create_pool_calls[-1]["max_size"], 2)
+        self.assertEqual(create_pool_calls[-1]["statement_cache_size"], 0)
+
+        # Verify migration SQL only creates pi_bridge schema + pi_bridge.state table
+        for ddl in executed_sql:
+            self.assertNotIn("DROP", ddl.upper())
+            self.assertNotIn("public.", ddl.lower())
+
+        executed_sql.clear()
+
+        now = utc_now()
+        sub_id = compute_subscription_id(
+            "pi-owner",
+            "https://example.com/hook",
+            "discord.message.received",
+            {"channel_id": "222"},
+        )
+        sub = SubscriptionRecord(
+            id=sub_id,
+            principal="pi-owner",
+            event_name="discord.message.received",
+            arguments={"channel_id": "222"},
+            arguments_json=canonical_json({"channel_id": "222"}),
+            callback_url="https://example.com/hook",
+            signing_secret=_make_whsec(),
+            expires_at=now + timedelta(minutes=15),
+        )
+        await store.upsert_subscription(sub)
+        got_sub = await store.get_subscription(sub_id)
+        self.assertIsNotNone(got_sub)
+        assert got_sub is not None
+        self.assertEqual(got_sub.id, sub_id)
+        self.assertEqual(len(await store.list_active_subscriptions("discord.message.received", now=now)), 1)
+        self.assertEqual(await store.list_active_subscriptions("discord.message.received", now=now + timedelta(minutes=20)), [])
+
+        await store.mark_callback_verified("pi-owner", "https://example.com/hook", now + timedelta(minutes=5))
+        self.assertTrue(await store.is_callback_verified("pi-owner", "https://example.com/hook", now=now))
+        self.assertFalse(await store.is_callback_verified("pi-owner", "https://example.com/hook", now=now + timedelta(minutes=10)))
+
+        # Rules CRUD + expiry + in-memory cache (second read issues zero SQL)
+        active_rule = InboundEventRule("rule_a", "allow", None, "42", "mention", expires_at=now + timedelta(days=7))
+        expired_rule = InboundEventRule("rule_b", "allow", "222", "43", "question", expires_at=now - timedelta(seconds=5))
+        await store.upsert_inbound_rule(active_rule)
+        await store.upsert_inbound_rule(expired_rule)
+
+        sql_count_before_first_read = len(executed_sql)
+        rules1 = await store.list_inbound_rules(now=now)
+        self.assertEqual([r.rule_id for r in rules1], ["rule_a"])
+        sql_count_after_first_read = len(executed_sql)
+        self.assertGreater(sql_count_after_first_read, sql_count_before_first_read)
+
+        rules2 = await store.list_inbound_rules(now=now)
+        self.assertEqual([r.rule_id for r in rules2], ["rule_a"])
+        self.assertEqual(len(executed_sql), sql_count_after_first_read)  # cached!
+
+        # Debounce config CRUD + in-memory cache
+        await store.set_debounce_config(DebounceConfig(sender_cooldown_seconds=45, channel_max_per_minute=4))
+        sql_before_deb = len(executed_sql)
+        deb = await store.get_debounce_config()
+        self.assertEqual(deb.sender_cooldown_seconds, 45)
+        self.assertEqual(len(executed_sql), sql_before_deb)  # cached!
+
+        # Verified owner DM metadata
+        await store.record_verified_owner_dm("999", "8882", "7004", now=now)
+        dm_state = await store.get_verified_owner_dm("999")
+        self.assertIsNotNone(dm_state)
+        assert dm_state is not None
+        self.assertEqual(dm_state.dm_channel_id, "8882")
+
+        self.assertTrue(await store.remove_inbound_rule("rule_a"))
+        self.assertTrue(await store.delete_subscription("pi-owner", "discord.message.received", sub.arguments_json, sub.callback_url))
+
+        # Every runtime query touched only pi_bridge.state
+        for sql in executed_sql:
+            self.assertIn("pi_bridge.state", sql)
+
+        await store.close()
 
     async def test_cohost_missing_token_fails_isolated(self) -> None:
         app = web.Application()

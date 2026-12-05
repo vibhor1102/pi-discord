@@ -1,17 +1,101 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
+import re
 from typing import Any
 
 import discord
 
 from .config import PiBridgeConfig
 from .mcp_server import PiMcpServer, ToolDefinition, ToolPermissionError
+from .storage import (
+    DebounceConfig,
+    InboundEventRule,
+    MAX_CHANNEL_MAX_PER_MINUTE,
+    MAX_SENDER_COOLDOWN_SECONDS,
+    VALID_RULE_EVENT_TYPES,
+    VALID_RULE_MODES,
+    compute_rule_id,
+    utc_now,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 MAX_HISTORY_LIMIT = 50
 MAX_CONTENT_LENGTH = 2000
+ALLOWED_MENTIONS_SAFE = discord.AllowedMentions(
+    everyone=False,
+    roles=False,
+    users=True,
+    replied_user=True,
+)
+
+
+def _parse_color(raw: Any) -> discord.Color:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if 0 <= raw <= 0xFFFFFF:
+            return discord.Color(raw)
+        raise ValueError("color integer must be between 0 and 0xFFFFFF.")
+    if isinstance(raw, str):
+        cleaned = raw.strip().lstrip("#")
+        if len(cleaned) == 6:
+            try:
+                return discord.Color(int(cleaned, 16))
+            except ValueError:
+                pass
+    raise ValueError("color must be a 6-digit hex string (e.g. '#3498db') or integer 0..16777215.")
+
+
+def _validate_permission_flags(
+    raw: Any,
+    *,
+    allow_none: bool = False,
+) -> dict[str, bool | None]:
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("permissions must be a non-empty object of Discord permission flags.")
+    valid_flags = discord.Permissions.VALID_FLAGS
+    validated: dict[str, bool | None] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or key not in valid_flags:
+            raise ValueError(f"Unknown Discord permission flag: {key!r}.")
+        if val is None and allow_none:
+            validated[key] = None
+        elif isinstance(val, bool):
+            validated[key] = val
+        else:
+            expected = "boolean or null" if allow_none else "boolean"
+            raise ValueError(f"Permission {key!r} must be a {expected}.")
+    return validated
+
+
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_QUESTION_PREFIX_RE = re.compile(
+    r"^(who|what|when|where|why|how|is|are|can|could|would|should|do|does|did|will|anybody|anyone)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_obvious_question(content: str) -> bool:
+    text = (content or "").strip()
+    if not text:
+        return False
+    without_urls = _URL_RE.sub("", text).strip()
+    if "?" in without_urls:
+        return True
+    if len(without_urls.split()) >= 2 and _QUESTION_PREFIX_RE.match(without_urls):
+        return True
+    return False
+
+
+def _translate_discord_error(exc: discord.DiscordException, action: str) -> Exception:
+    if isinstance(exc, discord.Forbidden):
+        return ToolPermissionError(f"Discord denied permission (403) to {action}: {exc}")
+    if isinstance(exc, discord.NotFound):
+        return ValueError(f"Discord resource not found (404) while trying to {action}: {exc}")
+    if isinstance(exc, discord.HTTPException):
+        return ValueError(f"Discord API error ({exc.status}) while trying to {action}: {exc.text}")
+    return ValueError(f"Discord error while trying to {action}: {exc}")
 
 
 def build_pi_intents() -> discord.Intents:
@@ -66,11 +150,64 @@ class PiDiscordBot(discord.Client):
 
     def _is_channel_allowed(self, channel: Any) -> bool:
         guild = getattr(channel, "guild", None)
-        if guild is not None and not self._is_guild_allowed(guild.id):
+        if guild is None or not self._is_guild_allowed(guild.id):
             return False
         if self.config.allowed_channel_ids and channel.id not in self.config.allowed_channel_ids:
             return False
         return True
+
+    def _resolve_bot_permissions(
+        self,
+        channel: Any,
+        *,
+        allow_category: bool = False,
+    ) -> discord.Permissions | None:
+        allowed_types: tuple[type[Any], ...] = (
+            (discord.TextChannel, discord.CategoryChannel)
+            if allow_category
+            else (discord.TextChannel,)
+        )
+        if not isinstance(channel, allowed_types):
+            return None
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return None
+        me = getattr(guild, "me", None)
+        if me is None:
+            return None
+        perms_fn = getattr(channel, "permissions_for", None)
+        if not callable(perms_fn):
+            return None
+        perms = perms_fn(me)
+        if perms is None:
+            return None
+        return perms
+
+    def _can_view_channel(self, channel: Any, *, allow_category: bool = False) -> bool:
+        if not self._is_channel_allowed(channel):
+            return False
+        perms = self._resolve_bot_permissions(channel, allow_category=allow_category)
+        return bool(perms is not None and getattr(perms, "view_channel", False))
+
+    def _can_read_channel(self, channel: Any) -> bool:
+        if not self._is_channel_allowed(channel):
+            return False
+        perms = self._resolve_bot_permissions(channel, allow_category=False)
+        return bool(
+            perms is not None
+            and getattr(perms, "view_channel", False)
+            and getattr(perms, "read_message_history", False)
+        )
+
+    def _can_send_channel(self, channel: Any) -> bool:
+        if not self._is_channel_allowed(channel):
+            return False
+        perms = self._resolve_bot_permissions(channel, allow_category=False)
+        return bool(
+            perms is not None
+            and getattr(perms, "view_channel", False)
+            and getattr(perms, "send_messages", False)
+        )
 
     def _get_allowed_guild(self, guild_id: int) -> discord.Guild:
         if not self._is_guild_allowed(guild_id):
@@ -78,9 +215,18 @@ class PiDiscordBot(discord.Client):
         guild = self.get_guild(guild_id)
         if guild is None:
             raise ValueError(f"Guild {guild_id} not found in bot cache.")
+        if getattr(guild, "me", None) is None:
+            raise ToolPermissionError(f"Bot is not an active member of guild {guild_id}.")
         return guild
 
-    async def _get_allowed_channel(self, channel_id: int) -> Any:
+    async def _get_allowed_channel(
+        self,
+        channel_id: int,
+        *,
+        require_read: bool = False,
+        require_send: bool = False,
+        allow_category: bool = False,
+    ) -> discord.TextChannel | discord.CategoryChannel:
         if self.config.allowed_channel_ids and channel_id not in self.config.allowed_channel_ids:
             raise ToolPermissionError(f"Channel {channel_id} is not in PI_ALLOWED_CHANNEL_IDS.")
         channel = self.get_channel(channel_id)
@@ -88,11 +234,25 @@ class PiDiscordBot(discord.Client):
             try:
                 channel = await self.fetch_channel(channel_id)
             except discord.DiscordException as exc:
-                raise ValueError(f"Could not resolve channel {channel_id}: {exc}") from exc
+                raise _translate_discord_error(exc, f"resolve channel {channel_id}") from exc
         if isinstance(channel, (discord.DMChannel, discord.GroupChannel)) or getattr(channel, "guild", None) is None:
             raise ToolPermissionError("Direct message channels are not accessible via guild channel tools.")
+        allowed_types: tuple[type[Any], ...] = (
+            (discord.TextChannel, discord.CategoryChannel)
+            if allow_category
+            else (discord.TextChannel,)
+        )
+        if not isinstance(channel, allowed_types):
+            kind_desc = "guild text channel or category" if allow_category else "guild text channel"
+            raise ToolPermissionError(f"Channel {channel_id} is not a {kind_desc}.")
         if not self._is_channel_allowed(channel):
             raise ToolPermissionError(f"Channel {channel_id} is outside allowed scope.")
+        if not self._can_view_channel(channel, allow_category=allow_category):
+            raise ToolPermissionError(f"Missing Discord View Channel permission in channel {channel_id}.")
+        if require_read and not self._can_read_channel(channel):
+            raise ToolPermissionError(f"Missing Discord Read Message History permission in channel {channel_id}.")
+        if require_send and not self._can_send_channel(channel):
+            raise ToolPermissionError(f"Missing Discord Send Messages permission in channel {channel_id}.")
         return channel
 
     def _register_tools(self) -> None:
@@ -108,7 +268,7 @@ class PiDiscordBot(discord.Client):
         self.mcp_server.register_tool(
             ToolDefinition(
                 name="discord_list_channels",
-                description="List channels in an allowed Discord server.",
+                description="List visible guild text channels and categories in a Discord server.",
                 input_schema={
                     "type": "object",
                     "properties": {"guild_id": {"type": "string"}},
@@ -172,7 +332,7 @@ class PiDiscordBot(discord.Client):
         self.mcp_server.register_tool(
             ToolDefinition(
                 name="discord_get_channel_settings",
-                description="Read settings/metadata for an allowed Discord channel.",
+                description="Read settings/metadata for a visible guild text channel or category.",
                 input_schema={
                     "type": "object",
                     "properties": {"channel_id": {"type": "string"}},
@@ -186,7 +346,7 @@ class PiDiscordBot(discord.Client):
         self.mcp_server.register_tool(
             ToolDefinition(
                 name="discord_list_roles",
-                description="List roles in an allowed Discord server.",
+                description="List roles and their permissions/hierarchy details in a Discord server.",
                 input_schema={
                     "type": "object",
                     "properties": {"guild_id": {"type": "string"}},
@@ -200,7 +360,7 @@ class PiDiscordBot(discord.Client):
         self.mcp_server.register_tool(
             ToolDefinition(
                 name="discord_send_message",
-                description="Send or reply to a message in an allowed channel (requires PI_WRITES_ENABLED=true; mass mentions disabled).",
+                description="Send or reply to a message in a viewable guild text channel where the bot has Send Messages (mass mentions disabled).",
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -217,8 +377,93 @@ class PiDiscordBot(discord.Client):
         )
         self.mcp_server.register_tool(
             ToolDefinition(
+                name="discord_edit_message",
+                description="Edit a bot-authored message by channel_id and message_id (mass mentions disabled).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "channel_id": {"type": "string"},
+                        "message_id": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["channel_id", "message_id", "content"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_edit_message,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_delete_message",
+                description="Delete a single message by channel_id and message_id (requires Manage Messages for other users' messages).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "channel_id": {"type": "string"},
+                        "message_id": {"type": "string"},
+                    },
+                    "required": ["channel_id", "message_id"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+                destructive=True,
+            ),
+            self.tool_delete_message,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_create_role",
+                description="Create a role in a Discord server (requires Discord Manage Roles permission).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "guild_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "color": {"type": ["string", "integer"]},
+                        "hoist": {"type": "boolean"},
+                        "mentionable": {"type": "boolean"},
+                        "permissions": {
+                            "type": "object",
+                            "additionalProperties": {"type": "boolean"},
+                        },
+                    },
+                    "required": ["guild_id", "name"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_create_role,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_edit_role",
+                description="Edit a role's properties or named permission booleans (requires Discord Manage Roles and role hierarchy).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "guild_id": {"type": "string"},
+                        "role_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "color": {"type": ["string", "integer"]},
+                        "hoist": {"type": "boolean"},
+                        "mentionable": {"type": "boolean"},
+                        "permissions": {
+                            "type": "object",
+                            "additionalProperties": {"type": "boolean"},
+                        },
+                    },
+                    "required": ["guild_id", "role_id"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_edit_role,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
                 name="discord_manage_member_role",
-                description="Assign or remove an explicitly allowed manageable role (requires PI_WRITES_ENABLED=true and PI_ADMIN_ENABLED=true).",
+                description="Assign or remove a role on a guild member (requires Discord Manage Roles and role hierarchy).",
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -236,14 +481,39 @@ class PiDiscordBot(discord.Client):
         )
         self.mcp_server.register_tool(
             ToolDefinition(
+                name="discord_create_channel",
+                description="Create a guild text channel or category (requires Discord Manage Channels permission).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "guild_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "kind": {"type": "string", "enum": ["text", "category"]},
+                        "category_id": {"type": "string"},
+                        "topic": {"type": "string"},
+                        "slowmode_delay": {"type": "integer", "minimum": 0, "maximum": 21600},
+                        "nsfw": {"type": "boolean"},
+                    },
+                    "required": ["guild_id", "name"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_create_channel,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
                 name="discord_edit_channel_metadata",
-                description="Edit topic or slowmode on an explicitly editable channel (requires PI_WRITES_ENABLED=true and PI_ADMIN_ENABLED=true).",
+                description="Edit name, topic, slowmode, nsfw, or category on a guild text channel or category (requires Manage Channels).",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "channel_id": {"type": "string"},
+                        "name": {"type": "string"},
                         "topic": {"type": "string"},
                         "slowmode_delay": {"type": "integer", "minimum": 0, "maximum": 21600},
+                        "nsfw": {"type": "boolean"},
+                        "category_id": {"type": ["string", "null"]},
                     },
                     "required": ["channel_id"],
                     "additionalProperties": False,
@@ -251,6 +521,124 @@ class PiDiscordBot(discord.Client):
                 read_only=False,
             ),
             self.tool_edit_channel_metadata,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_set_channel_permissions",
+                description="Set or clear explicit channel/category permission overwrites for a role or member while preserving unrelated flags (requires Manage Roles).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "channel_id": {"type": "string"},
+                        "target_type": {"type": "string", "enum": ["role", "member"]},
+                        "target_id": {"type": "string"},
+                        "clear": {"type": "boolean"},
+                        "permissions": {
+                            "type": "object",
+                            "additionalProperties": {"type": ["boolean", "null"]},
+                        },
+                    },
+                    "required": ["channel_id", "target_type", "target_id"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_set_channel_permissions,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_reply_owner_dm",
+                description="Reply to a verified incoming 1:1 owner DM (no generic DM targeting or group DMs; mass mentions disabled).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "user_id": {"type": "string"},
+                        "content": {"type": "string"},
+                        "reply_to_message_id": {"type": "string"},
+                    },
+                    "required": ["content"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_reply_owner_dm,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_list_event_rules",
+                description="List active inbound event allow/mute override rules and current debounce settings.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "include_expired": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                read_only=True,
+            ),
+            self.tool_list_event_rules,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_set_event_rule",
+                description="Create or update a channel-scoped or sender-scoped inbound event allow/mute rule (at least one of channel_id or author_id required).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "mode": {"type": "string", "enum": ["allow", "mute"]},
+                        "channel_id": {"type": "string"},
+                        "author_id": {"type": "string"},
+                        "event_type": {"type": "string", "enum": ["mention", "reply", "question", "*"]},
+                        "ttl_seconds": {"type": "integer", "minimum": 60, "maximum": 31536000},
+                        "expires_at": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_set_event_rule,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_remove_event_rule",
+                description="Remove an inbound event override rule by rule_id.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "rule_id": {"type": "string"},
+                    },
+                    "required": ["rule_id"],
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_remove_event_rule,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_get_debounce_config",
+                description="Get current inbound event sender cooldown and per-channel wake cap settings.",
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                read_only=True,
+            ),
+            self.tool_get_debounce_config,
+        )
+        self.mcp_server.register_tool(
+            ToolDefinition(
+                name="discord_set_debounce_config",
+                description="Configure inbound event sender cooldown (0..3600s) and per-channel max wakes per minute (1..60).",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "sender_cooldown_seconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+                        "channel_max_per_minute": {"type": "integer", "minimum": 1, "maximum": 60},
+                    },
+                    "additionalProperties": False,
+                },
+                read_only=False,
+            ),
+            self.tool_set_debounce_config,
         )
 
     async def tool_list_guilds(self, _args: dict[str, Any]) -> dict[str, Any]:
@@ -261,7 +649,7 @@ class PiDiscordBot(discord.Client):
                 "member_count": g.member_count,
             }
             for g in self.guilds
-            if self._is_guild_allowed(g.id)
+            if self._is_guild_allowed(g.id) and getattr(g, "me", None) is not None
         ]
         return {"guilds": guilds}
 
@@ -278,13 +666,13 @@ class PiDiscordBot(discord.Client):
                 "category_id": str(ch.category_id) if getattr(ch, "category_id", None) else None,
             }
             for ch in guild.channels
-            if self._is_channel_allowed(ch)
+            if self._can_view_channel(ch, allow_category=True)
         ]
         return {"guild_id": str(guild.id), "channels": channels}
 
     async def tool_get_messages(self, args: dict[str, Any]) -> dict[str, Any]:
         channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
-        channel = await self._get_allowed_channel(channel_id)
+        channel = await self._get_allowed_channel(channel_id, require_read=True)
         if not isinstance(channel, discord.abc.Messageable):
             raise ValueError(f"Channel {channel_id} is not messageable.")
 
@@ -319,15 +707,20 @@ class PiDiscordBot(discord.Client):
     async def tool_get_message(self, args: dict[str, Any]) -> dict[str, Any]:
         channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
         message_id = _parse_snowflake(args.get("message_id"), "message_id")
-        channel = await self._get_allowed_channel(channel_id)
+        channel = await self._get_allowed_channel(channel_id, require_read=True)
         if not isinstance(channel, discord.abc.Messageable):
             raise ValueError(f"Channel {channel_id} is not messageable.")
-        msg = await channel.fetch_message(message_id)
+        try:
+            msg = await channel.fetch_message(message_id)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"fetch message {message_id}") from exc
         return {"message": _serialize_message(msg)}
 
     async def tool_get_guild_settings(self, args: dict[str, Any]) -> dict[str, Any]:
         guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
         guild = self._get_allowed_guild(guild_id)
+        system_ch = guild.system_channel if guild.system_channel and self._can_view_channel(guild.system_channel) else None
+        rules_ch = guild.rules_channel if guild.rules_channel and self._can_view_channel(guild.rules_channel) else None
         return {
             "guild_id": str(guild.id),
             "name": guild.name,
@@ -335,13 +728,13 @@ class PiDiscordBot(discord.Client):
             "verification_level": str(guild.verification_level),
             "preferred_locale": str(guild.preferred_locale),
             "afk_timeout": guild.afk_timeout,
-            "system_channel_id": str(guild.system_channel.id) if guild.system_channel else None,
-            "rules_channel_id": str(guild.rules_channel.id) if guild.rules_channel else None,
+            "system_channel_id": str(system_ch.id) if system_ch else None,
+            "rules_channel_id": str(rules_ch.id) if rules_ch else None,
         }
 
     async def tool_get_channel_settings(self, args: dict[str, Any]) -> dict[str, Any]:
         channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
-        channel = await self._get_allowed_channel(channel_id)
+        channel = await self._get_allowed_channel(channel_id, allow_category=True)
         return {
             "channel_id": str(channel.id),
             "guild_id": str(channel.guild.id) if getattr(channel, "guild", None) else None,
@@ -353,29 +746,86 @@ class PiDiscordBot(discord.Client):
             "category_id": str(channel.category_id) if getattr(channel, "category_id", None) else None,
         }
 
+    @staticmethod
+    def _serialize_role(role: discord.Role) -> dict[str, Any]:
+        perms = role.permissions
+        enabled_perms = sorted(flag for flag, value in perms if value)
+        color_val = getattr(getattr(role, "color", None), "value", 0)
+        return {
+            "role_id": str(role.id),
+            "name": role.name,
+            "position": role.position,
+            "color": f"#{int(color_val):06x}",
+            "hoist": role.hoist,
+            "mentionable": role.mentionable,
+            "managed": role.managed,
+            "is_admin": bool(perms.administrator),
+            "permissions": enabled_perms,
+        }
+
     async def tool_list_roles(self, args: dict[str, Any]) -> dict[str, Any]:
         guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
         guild = self._get_allowed_guild(guild_id)
-        roles = [
-            {
-                "role_id": str(role.id),
-                "name": role.name,
-                "position": role.position,
-                "hoist": role.hoist,
-                "mentionable": role.mentionable,
-                "managed": role.managed,
-                "is_admin": bool(role.permissions.administrator),
-            }
-            for role in guild.roles
-        ]
+        roles = [self._serialize_role(role) for role in guild.roles]
         return {"guild_id": str(guild.id), "roles": roles}
 
-    async def tool_send_message(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _require_writes_enabled(self) -> None:
         if not self.config.writes_enabled:
-            raise ToolPermissionError("Message sending is disabled (PI_WRITES_ENABLED=false).")
+            raise ToolPermissionError("Writes are disabled (PI_WRITES_ENABLED=false).")
+
+    @staticmethod
+    def _require_guild_permission(guild: discord.Guild, flag: str, label: str) -> None:
+        me = getattr(guild, "me", None)
+        if me is None:
+            raise ToolPermissionError(f"Bot is not an active member of guild {guild.id}.")
+        guild_perms = getattr(me, "guild_permissions", None)
+        if guild_perms is None or not (getattr(guild_perms, "administrator", False) or getattr(guild_perms, flag, False)):
+            raise ToolPermissionError(f"Missing Discord {label} permission in guild {guild.id}.")
+
+    @staticmethod
+    def _check_role_hierarchy(guild: discord.Guild, role: discord.Role, action: str) -> None:
+        me = getattr(guild, "me", None)
+        if me is None:
+            raise ToolPermissionError(f"Bot is not an active member of guild {guild.id}.")
+        if getattr(guild, "owner_id", None) == getattr(me, "id", None):
+            return
+        top_role = getattr(me, "top_role", None)
+        if top_role is not None:
+            at_or_above = (
+                top_role <= role
+                if isinstance(top_role, discord.Role) and isinstance(role, discord.Role)
+                else getattr(top_role, "position", 0) <= getattr(role, "position", 0)
+            )
+            if at_or_above:
+                raise ToolPermissionError(
+                    f"Cannot {action} role {role.id} because it is at or above the bot's highest role."
+                )
+
+    @staticmethod
+    def _apply_permission_updates(
+        guild: discord.Guild,
+        base_permissions: discord.Permissions,
+        updates: dict[str, bool | None],
+    ) -> discord.Permissions:
+        me = getattr(guild, "me", None)
+        bot_perms = getattr(me, "guild_permissions", None)
+        bot_is_admin = bool(bot_perms is not None and getattr(bot_perms, "administrator", False))
+        new_perms = discord.Permissions(base_permissions.value)
+        for flag, value in updates.items():
+            assert isinstance(value, bool)
+            if value and not getattr(base_permissions, flag, False) and not bot_is_admin:
+                if bot_perms is None or not getattr(bot_perms, flag, False):
+                    raise ToolPermissionError(
+                        f"Cannot grant permission {flag!r} that the bot itself does not hold."
+                    )
+            setattr(new_perms, flag, value)
+        return new_perms
+
+    async def tool_send_message(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
 
         channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
-        channel = await self._get_allowed_channel(channel_id)
+        channel = await self._get_allowed_channel(channel_id, require_send=True)
         if not isinstance(channel, discord.abc.Messageable):
             raise ValueError(f"Channel {channel_id} is not messageable.")
 
@@ -387,27 +837,175 @@ class PiDiscordBot(discord.Client):
 
         reference: discord.MessageReference | None = None
         if "reply_to_message_id" in args and args["reply_to_message_id"] is not None:
+            if not self._can_read_channel(channel):
+                raise ToolPermissionError(
+                    f"Missing Discord Read Message History permission to reply in channel {channel_id}."
+                )
             reply_id = _parse_snowflake(args["reply_to_message_id"], "reply_to_message_id")
             reference = discord.MessageReference(message_id=reply_id, channel_id=channel_id)
 
-        allowed_mentions = discord.AllowedMentions(
-            everyone=False,
-            roles=False,
-            users=True,
-            replied_user=True,
-        )
-        sent = await channel.send(
-            content=content,
-            reference=reference,
-            allowed_mentions=allowed_mentions,
-        )
+        try:
+            sent = await channel.send(
+                content=content,
+                reference=reference,
+                allowed_mentions=ALLOWED_MENTIONS_SAFE,
+            )
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"send message in channel {channel_id}") from exc
         return {"sent": _serialize_message(sent)}
 
-    async def tool_manage_member_role(self, args: dict[str, Any]) -> dict[str, Any]:
-        if not self.config.writes_enabled or not self.config.admin_enabled:
-            raise ToolPermissionError(
-                "Scoped admin tools are disabled (require PI_WRITES_ENABLED=true and PI_ADMIN_ENABLED=true)."
+    async def tool_edit_message(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+        message_id = _parse_snowflake(args.get("message_id"), "message_id")
+        channel = await self._get_allowed_channel(channel_id, require_read=True, require_send=True)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise ValueError(f"Channel {channel_id} is not messageable.")
+
+        content = args.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("content must be a non-empty string.")
+        if len(content) > MAX_CONTENT_LENGTH:
+            raise ValueError(f"content exceeds {MAX_CONTENT_LENGTH} characters.")
+
+        try:
+            msg = await channel.fetch_message(message_id)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"fetch message {message_id}") from exc
+
+        if self.user is None or msg.author.id != self.user.id:
+            raise ToolPermissionError("Can only edit messages authored by this bot.")
+
+        try:
+            edited = await msg.edit(content=content, allowed_mentions=ALLOWED_MENTIONS_SAFE)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"edit message {message_id}") from exc
+        return {"edited": _serialize_message(edited or msg)}
+
+    async def tool_delete_message(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+        message_id = _parse_snowflake(args.get("message_id"), "message_id")
+        channel = await self._get_allowed_channel(channel_id, require_read=True)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise ValueError(f"Channel {channel_id} is not messageable.")
+
+        try:
+            msg = await channel.fetch_message(message_id)
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"fetch message {message_id}") from exc
+
+        is_own = self.user is not None and msg.author.id == self.user.id
+        if not is_own:
+            perms = self._resolve_bot_permissions(channel, allow_category=False)
+            if perms is None or not getattr(perms, "manage_messages", False):
+                raise ToolPermissionError(
+                    f"Missing Discord Manage Messages permission to delete another user's message in channel {channel_id}."
+                )
+
+        try:
+            await msg.delete()
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"delete message {message_id}") from exc
+
+        return {
+            "channel_id": str(channel_id),
+            "message_id": str(message_id),
+            "deleted": True,
+        }
+
+    async def tool_create_role(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
+        guild = self._get_allowed_guild(guild_id)
+        self._require_guild_permission(guild, "manage_roles", "Manage Roles")
+
+        name = args.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 100:
+            raise ValueError("name must be a non-empty string up to 100 characters.")
+
+        create_kwargs: dict[str, Any] = {"name": name.strip()}
+        if "color" in args and args["color"] is not None:
+            create_kwargs["color"] = _parse_color(args["color"])
+        if "hoist" in args and args["hoist"] is not None:
+            if not isinstance(args["hoist"], bool):
+                raise ValueError("hoist must be a boolean.")
+            create_kwargs["hoist"] = args["hoist"]
+        if "mentionable" in args and args["mentionable"] is not None:
+            if not isinstance(args["mentionable"], bool):
+                raise ValueError("mentionable must be a boolean.")
+            create_kwargs["mentionable"] = args["mentionable"]
+        if "permissions" in args and args["permissions"] is not None:
+            updates = _validate_permission_flags(args["permissions"], allow_none=False)
+            create_kwargs["permissions"] = self._apply_permission_updates(
+                guild, discord.Permissions.none(), updates
             )
+
+        try:
+            role = await guild.create_role(**create_kwargs, reason="pi_bridge role creation")
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"create role in guild {guild_id}") from exc
+        return {"guild_id": str(guild.id), "role": self._serialize_role(role)}
+
+    async def tool_edit_role(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
+        role_id = _parse_snowflake(args.get("role_id"), "role_id")
+        guild = self._get_allowed_guild(guild_id)
+        self._require_guild_permission(guild, "manage_roles", "Manage Roles")
+
+        role = guild.get_role(role_id)
+        if role is None:
+            raise ValueError(f"Role {role_id} not found in guild {guild_id}.")
+        if role.managed:
+            raise ToolPermissionError("Cannot edit integration-managed roles.")
+        if not role.is_default():
+            self._check_role_hierarchy(guild, role, "edit")
+
+        edit_kwargs: dict[str, Any] = {}
+        if "name" in args and args["name"] is not None:
+            if role.is_default():
+                raise ValueError("Cannot rename the @everyone role.")
+            name = args["name"]
+            if not isinstance(name, str) or not name.strip() or len(name) > 100:
+                raise ValueError("name must be a non-empty string up to 100 characters.")
+            edit_kwargs["name"] = name.strip()
+        if "color" in args and args["color"] is not None:
+            if role.is_default():
+                raise ValueError("Cannot change color on the @everyone role.")
+            edit_kwargs["color"] = _parse_color(args["color"])
+        if "hoist" in args and args["hoist"] is not None:
+            if role.is_default():
+                raise ValueError("Cannot change hoist on the @everyone role.")
+            if not isinstance(args["hoist"], bool):
+                raise ValueError("hoist must be a boolean.")
+            edit_kwargs["hoist"] = args["hoist"]
+        if "mentionable" in args and args["mentionable"] is not None:
+            if role.is_default():
+                raise ValueError("Cannot change mentionable on the @everyone role.")
+            if not isinstance(args["mentionable"], bool):
+                raise ValueError("mentionable must be a boolean.")
+            edit_kwargs["mentionable"] = args["mentionable"]
+        if "permissions" in args and args["permissions"] is not None:
+            updates = _validate_permission_flags(args["permissions"], allow_none=False)
+            edit_kwargs["permissions"] = self._apply_permission_updates(guild, role.permissions, updates)
+
+        if not edit_kwargs:
+            raise ValueError("At least one role field (name, color, hoist, mentionable, permissions) must be provided.")
+
+        try:
+            updated = await role.edit(**edit_kwargs, reason="pi_bridge role edit")
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"edit role {role_id}") from exc
+        return {"guild_id": str(guild.id), "role": self._serialize_role(updated or role)}
+
+    async def tool_manage_member_role(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
         guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
         user_id = _parse_snowflake(args.get("user_id"), "user_id")
         role_id = _parse_snowflake(args.get("role_id"), "role_id")
@@ -415,36 +1013,30 @@ class PiDiscordBot(discord.Client):
         if action not in {"add", "remove"}:
             raise ValueError("action must be 'add' or 'remove'.")
 
-        if role_id not in self.config.manageable_role_ids:
-            raise ToolPermissionError(f"Role {role_id} is not in PI_MANAGEABLE_ROLE_IDS.")
-
         guild = self._get_allowed_guild(guild_id)
+        self._require_guild_permission(guild, "manage_roles", "Manage Roles")
+
         role = guild.get_role(role_id)
         if role is None:
             raise ValueError(f"Role {role_id} not found in guild {guild_id}.")
         if role.is_default() or role.managed:
-            raise ToolPermissionError("Cannot manage @everyone or integration-managed roles.")
-        perms = role.permissions
-        if (
-            perms.administrator
-            or perms.manage_guild
-            or perms.manage_roles
-            or perms.manage_webhooks
-            or perms.ban_members
-            or perms.kick_members
-        ):
-            raise ToolPermissionError("Cannot manage roles with elevated administrative/moderation permissions.")
+            raise ToolPermissionError("Cannot assign or remove @everyone or integration-managed roles.")
+        self._check_role_hierarchy(guild, role, "assign/remove")
 
         member = guild.get_member(user_id)
         if member is None:
-            member = await guild.fetch_member(user_id)
-        if member.bot:
-            raise ToolPermissionError("Refusing to modify roles on bot accounts.")
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.DiscordException as exc:
+                raise _translate_discord_error(exc, f"fetch member {user_id}") from exc
 
-        if action == "add":
-            await member.add_roles(role, reason="pi_bridge scoped role assignment")
-        else:
-            await member.remove_roles(role, reason="pi_bridge scoped role removal")
+        try:
+            if action == "add":
+                await member.add_roles(role, reason="pi_bridge role assignment")
+            else:
+                await member.remove_roles(role, reason="pi_bridge role removal")
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"{action} role {role_id} on member {user_id}") from exc
 
         return {
             "guild_id": str(guild.id),
@@ -454,35 +1046,377 @@ class PiDiscordBot(discord.Client):
             "ok": True,
         }
 
-    async def tool_edit_channel_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
-        if not self.config.writes_enabled or not self.config.admin_enabled:
-            raise ToolPermissionError(
-                "Scoped admin tools are disabled (require PI_WRITES_ENABLED=true and PI_ADMIN_ENABLED=true)."
-            )
-        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
-        if channel_id not in self.config.editable_channel_ids:
-            raise ToolPermissionError(f"Channel {channel_id} is not in PI_EDITABLE_CHANNEL_IDS.")
+    async def tool_create_channel(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
 
-        channel = await self._get_allowed_channel(channel_id)
+        guild_id = _parse_snowflake(args.get("guild_id"), "guild_id")
+        guild = self._get_allowed_guild(guild_id)
+        self._require_guild_permission(guild, "manage_channels", "Manage Channels")
+
+        name = args.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 100:
+            raise ValueError("name must be a non-empty string up to 100 characters.")
+
+        kind = args.get("kind", "text")
+        if kind not in {"text", "category"}:
+            raise ValueError("kind must be 'text' or 'category'.")
+
+        try:
+            if kind == "category":
+                if any(args.get(k) is not None for k in ("category_id", "topic", "slowmode_delay", "nsfw")):
+                    raise ValueError("category_id, topic, slowmode_delay, and nsfw apply only to kind='text'.")
+                created = await guild.create_category(name=name.strip(), reason="pi_bridge category creation")
+            else:
+                kwargs: dict[str, Any] = {}
+                if "category_id" in args and args["category_id"] is not None:
+                    cat_id = _parse_snowflake(args["category_id"], "category_id")
+                    cat = guild.get_channel(cat_id)
+                    if not isinstance(cat, discord.CategoryChannel) or not self._can_view_channel(cat, allow_category=True):
+                        raise ValueError(f"Category {cat_id} not found or not accessible in guild {guild_id}.")
+                    kwargs["category"] = cat
+                if "topic" in args and args["topic"] is not None:
+                    topic = args["topic"]
+                    if not isinstance(topic, str) or len(topic) > 1024:
+                        raise ValueError("topic must be a string up to 1024 characters.")
+                    kwargs["topic"] = topic
+                if "slowmode_delay" in args and args["slowmode_delay"] is not None:
+                    delay = args["slowmode_delay"]
+                    if not isinstance(delay, int) or not (0 <= delay <= 21600):
+                        raise ValueError("slowmode_delay must be an integer between 0 and 21600.")
+                    kwargs["slowmode_delay"] = delay
+                if "nsfw" in args and args["nsfw"] is not None:
+                    if not isinstance(args["nsfw"], bool):
+                        raise ValueError("nsfw must be a boolean.")
+                    kwargs["nsfw"] = args["nsfw"]
+                created = await guild.create_text_channel(
+                    name=name.strip(),
+                    **kwargs,
+                    reason="pi_bridge channel creation",
+                )
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"create {kind} in guild {guild_id}") from exc
+
+        return {
+            "guild_id": str(guild.id),
+            "channel_id": str(created.id),
+            "name": created.name,
+            "type": str(created.type),
+            "category_id": str(created.category_id) if getattr(created, "category_id", None) else None,
+        }
+
+    async def tool_edit_channel_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+        channel = await self._get_allowed_channel(channel_id, allow_category=True)
+        perms = self._resolve_bot_permissions(channel, allow_category=True)
+        if perms is None or not getattr(perms, "manage_channels", False):
+            raise ToolPermissionError(f"Missing Discord Manage Channels permission in channel {channel_id}.")
+
+        is_category = isinstance(channel, discord.CategoryChannel)
         edit_kwargs: dict[str, Any] = {}
+        if "name" in args and args["name"] is not None:
+            name = args["name"]
+            if not isinstance(name, str) or not name.strip() or len(name) > 100:
+                raise ValueError("name must be a non-empty string up to 100 characters.")
+            edit_kwargs["name"] = name.strip()
         if "topic" in args and args["topic"] is not None:
+            if is_category:
+                raise ValueError("Categories do not support 'topic'.")
             topic = args["topic"]
             if not isinstance(topic, str) or len(topic) > 1024:
                 raise ValueError("topic must be a string up to 1024 characters.")
             edit_kwargs["topic"] = topic
         if "slowmode_delay" in args and args["slowmode_delay"] is not None:
+            if is_category:
+                raise ValueError("Categories do not support 'slowmode_delay'.")
             delay = args["slowmode_delay"]
             if not isinstance(delay, int) or not (0 <= delay <= 21600):
                 raise ValueError("slowmode_delay must be an integer between 0 and 21600.")
             edit_kwargs["slowmode_delay"] = delay
+        if "nsfw" in args and args["nsfw"] is not None:
+            if is_category:
+                raise ValueError("Categories do not support 'nsfw'.")
+            if not isinstance(args["nsfw"], bool):
+                raise ValueError("nsfw must be a boolean.")
+            edit_kwargs["nsfw"] = args["nsfw"]
+        if "category_id" in args:
+            if is_category:
+                raise ValueError("Categories cannot be moved inside another category.")
+            raw_cat = args["category_id"]
+            if raw_cat is None or raw_cat == "":
+                edit_kwargs["category"] = None
+            else:
+                cat_id = _parse_snowflake(raw_cat, "category_id")
+                cat = channel.guild.get_channel(cat_id)
+                if not isinstance(cat, discord.CategoryChannel) or not self._can_view_channel(cat, allow_category=True):
+                    raise ValueError(f"Category {cat_id} not found or not accessible in guild {channel.guild.id}.")
+                edit_kwargs["category"] = cat
 
         if not edit_kwargs:
-            raise ValueError("At least one of 'topic' or 'slowmode_delay' must be provided.")
+            raise ValueError("At least one editable field must be provided.")
 
-        await channel.edit(**edit_kwargs, reason="pi_bridge scoped channel metadata edit")
+        try:
+            await channel.edit(**edit_kwargs, reason="pi_bridge channel metadata edit")
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"edit channel {channel_id}") from exc
         return {
             "channel_id": str(channel_id),
             "updated": sorted(edit_kwargs.keys()),
+            "ok": True,
+        }
+
+    async def tool_set_channel_permissions(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+
+        channel_id = _parse_snowflake(args.get("channel_id"), "channel_id")
+        target_type = args.get("target_type")
+        if target_type not in {"role", "member"}:
+            raise ValueError("target_type must be 'role' or 'member'.")
+        target_id = _parse_snowflake(args.get("target_id"), "target_id")
+        clear = bool(args.get("clear", False))
+
+        channel = await self._get_allowed_channel(channel_id, allow_category=True)
+        perms = self._resolve_bot_permissions(channel, allow_category=True)
+        if perms is None or not getattr(perms, "manage_roles", False):
+            raise ToolPermissionError(
+                f"Missing Discord Manage Roles permission to edit overwrites in channel {channel_id}."
+            )
+
+        guild = channel.guild
+        target: discord.Role | discord.Member
+        if target_type == "role":
+            role = guild.get_role(target_id)
+            if role is None:
+                raise ValueError(f"Role {target_id} not found in guild {guild.id}.")
+            target = role
+        else:
+            member = guild.get_member(target_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(target_id)
+                except discord.DiscordException as exc:
+                    raise _translate_discord_error(exc, f"fetch member {target_id}") from exc
+            target = member
+
+        try:
+            if clear:
+                await channel.set_permissions(target, overwrite=None, reason="pi_bridge clear permission overwrite")
+                return {
+                    "channel_id": str(channel_id),
+                    "target_type": target_type,
+                    "target_id": str(target_id),
+                    "cleared": True,
+                    "ok": True,
+                }
+
+            updates = _validate_permission_flags(args.get("permissions"), allow_none=True)
+            overwrite = channel.overwrites_for(target)
+            overwrite.update(**updates)
+            await channel.set_permissions(target, overwrite=overwrite, reason="pi_bridge update permission overwrite")
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"update permissions in channel {channel_id}") from exc
+
+        return {
+            "channel_id": str(channel_id),
+            "target_type": target_type,
+            "target_id": str(target_id),
+            "updated_flags": sorted(updates.keys()),
+            "ok": True,
+        }
+
+    async def tool_reply_owner_dm(self, args: dict[str, Any]) -> dict[str, Any]:
+        self._require_writes_enabled()
+        if not self.config.allow_owner_dms or not self.config.owner_user_ids:
+            raise ToolPermissionError("Owner DMs are disabled.")
+
+        raw_uid = args.get("user_id")
+        if raw_uid is not None:
+            target_uid = _parse_snowflake(raw_uid, "user_id")
+        elif len(self.config.owner_user_ids) == 1:
+            target_uid = next(iter(self.config.owner_user_ids))
+        else:
+            raise ValueError("user_id is required when multiple owner IDs are configured.")
+
+        if target_uid not in self.config.owner_user_ids:
+            raise ToolPermissionError(f"User {target_uid} is not a configured owner; generic DM targeting is disabled.")
+
+        verified = await self.mcp_server.store.get_verified_owner_dm(str(target_uid))
+        if verified is None:
+            raise ToolPermissionError(
+                f"No verified incoming owner DM found for user {target_uid}. The owner must DM the bot first."
+            )
+
+        content = args.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("content must be a non-empty string.")
+        if len(content) > MAX_CONTENT_LENGTH:
+            raise ValueError(f"content exceeds {MAX_CONTENT_LENGTH} characters.")
+
+        reference: discord.MessageReference | None = None
+        if "reply_to_message_id" in args and args["reply_to_message_id"] is not None:
+            reply_id = _parse_snowflake(args["reply_to_message_id"], "reply_to_message_id")
+            reference = discord.MessageReference(message_id=reply_id, channel_id=int(verified.dm_channel_id))
+
+        dm_channel = self.get_channel(int(verified.dm_channel_id))
+        if dm_channel is None:
+            user = self.get_user(target_uid)
+            if user is None:
+                try:
+                    user = await self.fetch_user(target_uid)
+                except discord.DiscordException as exc:
+                    raise _translate_discord_error(exc, f"fetch owner user {target_uid}") from exc
+            try:
+                dm_channel = user.dm_channel or await user.create_dm()
+            except discord.DiscordException as exc:
+                raise _translate_discord_error(exc, f"open DM with owner {target_uid}") from exc
+
+        if not isinstance(dm_channel, discord.DMChannel):
+            raise ToolPermissionError("Only 1:1 owner DM channels are permitted (group DMs are disallowed).")
+
+        try:
+            sent = await dm_channel.send(
+                content=content,
+                reference=reference,
+                allowed_mentions=ALLOWED_MENTIONS_SAFE,
+            )
+        except discord.DiscordException as exc:
+            raise _translate_discord_error(exc, f"reply in owner DM {target_uid}") from exc
+        return {"sent": _serialize_message(sent)}
+
+    @staticmethod
+    def _serialize_rule(rule: InboundEventRule) -> dict[str, Any]:
+        return {
+            "rule_id": rule.rule_id,
+            "mode": rule.mode,
+            "channel_id": rule.channel_id,
+            "author_id": rule.author_id,
+            "event_type": rule.event_type,
+            "expires_at": rule.expires_at.isoformat() if rule.expires_at else None,
+            "reason": rule.reason,
+            "created_at": rule.created_at.isoformat() if rule.created_at else None,
+        }
+
+    async def tool_list_event_rules(self, args: dict[str, Any]) -> dict[str, Any]:
+        include_expired = bool(args.get("include_expired", False))
+        rules = await self.mcp_server.store.list_inbound_rules(include_expired=include_expired)
+        debounce = await self.mcp_server.store.get_debounce_config()
+        return {
+            "rules": [self._serialize_rule(r) for r in rules],
+            "debounce": {
+                "sender_cooldown_seconds": debounce.sender_cooldown_seconds,
+                "channel_max_per_minute": debounce.channel_max_per_minute,
+            },
+        }
+
+    async def tool_set_event_rule(self, args: dict[str, Any]) -> dict[str, Any]:
+        mode = args.get("mode", "allow")
+        if mode not in VALID_RULE_MODES:
+            raise ValueError("mode must be 'allow' or 'mute'.")
+
+        raw_channel = args.get("channel_id")
+        raw_author = args.get("author_id")
+        channel_id: str | None = None
+        author_id: str | None = None
+
+        if raw_channel is not None and raw_channel != "":
+            cid = _parse_snowflake(raw_channel, "channel_id")
+            await self._get_allowed_channel(cid, require_read=True)
+            channel_id = str(cid)
+
+        if raw_author is not None and raw_author != "":
+            aid = _parse_snowflake(raw_author, "author_id")
+            author_id = str(aid)
+
+        if channel_id is None and author_id is None:
+            raise ValueError("At least one selector (channel_id or author_id) is required; catch-all rules are disallowed.")
+
+        event_type = args.get("event_type", "mention")
+        if event_type not in VALID_RULE_EVENT_TYPES:
+            raise ValueError("event_type must be one of: mention, reply, question, *.")
+
+        if "ttl_seconds" in args and args["ttl_seconds"] is not None and "expires_at" in args and args["expires_at"] is not None:
+            raise ValueError("Specify at most one of ttl_seconds or expires_at.")
+
+        expires_at: datetime | None = None
+        now = utc_now()
+        if "ttl_seconds" in args and args["ttl_seconds"] is not None:
+            ttl = args["ttl_seconds"]
+            if not isinstance(ttl, int) or isinstance(ttl, bool) or not (60 <= ttl <= 365 * 86400):
+                raise ValueError("ttl_seconds must be an integer between 60 and 31536000.")
+            expires_at = now + timedelta(seconds=ttl)
+        elif "expires_at" in args and args["expires_at"] is not None:
+            raw_exp = args["expires_at"]
+            if not isinstance(raw_exp, str) or not raw_exp.strip():
+                raise ValueError("expires_at must be an ISO-8601 UTC timestamp string.")
+            try:
+                parsed = datetime.fromisoformat(raw_exp.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("expires_at must be a valid ISO-8601 timestamp.") from exc
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.astimezone(timezone.utc)
+            if parsed <= now:
+                raise ValueError("expires_at must be in the future.")
+            expires_at = parsed
+
+        reason = args.get("reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 200):
+            raise ValueError("reason must be a string up to 200 characters.")
+
+        rule = InboundEventRule(
+            rule_id=compute_rule_id(mode, channel_id, author_id, event_type),
+            mode=mode,
+            channel_id=channel_id,
+            author_id=author_id,
+            event_type=event_type,
+            expires_at=expires_at,
+            reason=reason.strip() if isinstance(reason, str) and reason.strip() else None,
+            created_at=now,
+        )
+        saved = await self.mcp_server.store.upsert_inbound_rule(rule)
+        return {"rule": self._serialize_rule(saved), "ok": True}
+
+    async def tool_remove_event_rule(self, args: dict[str, Any]) -> dict[str, Any]:
+        rule_id = args.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise ValueError("rule_id must be a non-empty string.")
+        removed = await self.mcp_server.store.remove_inbound_rule(rule_id.strip())
+        return {"rule_id": rule_id.strip(), "removed": removed}
+
+    async def tool_get_debounce_config(self, _args: dict[str, Any]) -> dict[str, Any]:
+        cfg = await self.mcp_server.store.get_debounce_config()
+        return {
+            "sender_cooldown_seconds": cfg.sender_cooldown_seconds,
+            "channel_max_per_minute": cfg.channel_max_per_minute,
+        }
+
+    async def tool_set_debounce_config(self, args: dict[str, Any]) -> dict[str, Any]:
+        current = await self.mcp_server.store.get_debounce_config()
+        cooldown = current.sender_cooldown_seconds
+        max_per_min = current.channel_max_per_minute
+
+        if "sender_cooldown_seconds" in args and args["sender_cooldown_seconds"] is not None:
+            val = args["sender_cooldown_seconds"]
+            if not isinstance(val, int) or isinstance(val, bool) or not (0 <= val <= MAX_SENDER_COOLDOWN_SECONDS):
+                raise ValueError(f"sender_cooldown_seconds must be an integer between 0 and {MAX_SENDER_COOLDOWN_SECONDS}.")
+            cooldown = val
+
+        if "channel_max_per_minute" in args and args["channel_max_per_minute"] is not None:
+            val = args["channel_max_per_minute"]
+            if not isinstance(val, int) or isinstance(val, bool) or not (1 <= val <= MAX_CHANNEL_MAX_PER_MINUTE):
+                raise ValueError(f"channel_max_per_minute must be an integer between 1 and {MAX_CHANNEL_MAX_PER_MINUTE}.")
+            max_per_min = val
+
+        if "sender_cooldown_seconds" not in args and "channel_max_per_minute" not in args:
+            raise ValueError("At least one of sender_cooldown_seconds or channel_max_per_minute must be provided.")
+
+        saved = await self.mcp_server.store.set_debounce_config(
+            DebounceConfig(sender_cooldown_seconds=cooldown, channel_max_per_minute=max_per_min)
+        )
+        return {
+            "sender_cooldown_seconds": saved.sender_cooldown_seconds,
+            "channel_max_per_minute": saved.channel_max_per_minute,
             "ok": True,
         }
 
@@ -500,6 +1434,9 @@ class PiDiscordBot(discord.Client):
         resolved = ref.resolved
         if isinstance(resolved, discord.Message):
             if resolved.channel.id != message.channel.id:
+                return False
+            resolved_guild = getattr(resolved, "guild", None)
+            if resolved_guild is not None and message.guild is not None and resolved_guild.id != message.guild.id:
                 return False
             return resolved.author.id == self.user.id
         try:
@@ -531,16 +1468,57 @@ class PiDiscordBot(discord.Client):
         if is_dm:
             if not self.config.allow_owner_dms or message.author.id not in self.config.owner_user_ids:
                 return
+            await self.mcp_server.store.record_verified_owner_dm(
+                str(message.author.id),
+                str(message.channel.id),
+                str(message.id),
+            )
             trigger_type = "owner_dm"
         else:
-            if not self._is_channel_allowed(message.channel):
+            if not self._can_read_channel(message.channel):
                 return
+            ch_id = str(message.channel.id)
+            auth_id = str(message.author.id)
+            is_owner = message.author.id in self.config.owner_user_ids
+            rules = await self.mcp_server.store.list_inbound_rules()
+
+            detected_type: str | None = None
             if self._is_direct_mention(message):
-                trigger_type = "mention"
-            elif await self._is_reply_to_bot(message):
-                trigger_type = "reply"
+                detected_type = "mention"
+            elif (
+                message.reference is not None
+                and message.reference.message_id is not None
+                and any(r.event_type in {"reply", "*"} for r in rules)
+                and await self._is_reply_to_bot(message)
+            ):
+                detected_type = "reply"
+            elif _is_obvious_question(message.content or ""):
+                detected_type = "question"
             else:
                 return
+
+            # Mute rules take precedence over allow rules and owner default.
+            for rule in rules:
+                if rule.mode != "mute":
+                    continue
+                if rule.channel_id is not None and rule.channel_id != ch_id:
+                    continue
+                if rule.author_id is not None and rule.author_id != auth_id:
+                    continue
+                if rule.event_type in {"*", detected_type}:
+                    return
+
+            owner_default = is_owner and detected_type == "mention"
+            rule_allowed = any(
+                rule.mode == "allow"
+                and (rule.channel_id is None or rule.channel_id == ch_id)
+                and (rule.author_id is None or rule.author_id == auth_id)
+                and rule.event_type in {"*", detected_type}
+                for rule in rules
+            )
+            if not (owner_default or rule_allowed):
+                return
+            trigger_type = detected_type
 
         guild_id = str(message.guild.id) if message.guild is not None else None
         channel_id = str(message.channel.id)

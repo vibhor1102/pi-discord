@@ -3,17 +3,11 @@ services:
     name: pak-originals
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: ./scripts/render_build.sh
     startCommand: python -m host
     healthCheckPath: /health
     autoDeployTrigger: "off"
     envVars:
-      - key: ENABLE_PAK
-        value: "true"
-      - key: ENABLE_MACRION_JR
-        value: "false"
-      - key: ENABLE_PI
-        value: "false"
       - key: PAK_DISCORD_TOKEN
         sync: false
       - key: PAK_DATABASE_URL
@@ -34,17 +28,7 @@ services:
         sync: false
       - key: PI_MCP_AUTH_TOKEN
         sync: false
-      - key: PI_DATABASE_URL
+      - key: PI_TUNNEL_ID
         sync: false
-      - key: PI_ALLOWED_GUILD_IDS
+      - key: PI_TUNNEL_API_KEY
         sync: false
-      - key: PI_ALLOWED_CHANNEL_IDS
-        sync: false
-      - key: PI_OWNER_USER_IDS
-        sync: false
-      - key: PI_ALLOW_OWNER_DMS
-        value: "false"
-      - key: PI_WRITES_ENABLED
-        value: "false"
-      - key: PI_ADMIN_ENABLED
-        value: "false"

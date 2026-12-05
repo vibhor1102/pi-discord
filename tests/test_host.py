@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+import os
 import sys
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -16,6 +19,7 @@ from host.config import (
     build_macrion_env,
     build_pak_env,
     build_pi_env,
+    build_pi_tunnel_env,
 )
 from host.supervisor import BotProcessSupervisor
 
@@ -26,7 +30,7 @@ if str(PI_BOT_ROOT) not in sys.path:
 
 from pi_bridge.config import PiBridgeConfig  # noqa: E402
 from pi_bridge.mcp_server import PiMcpServer  # noqa: E402
-from pi_bridge.storage import SqliteBridgeStore  # noqa: E402
+from pi_bridge.storage import SqliteBridgeStore, SubscriptionRecord, canonical_json  # noqa: E402
 from pi_bridge.webhook import WebhookDeliveryClient  # noqa: E402
 
 
@@ -43,6 +47,83 @@ class HostConfigAndIsolationTests(unittest.TestCase):
         self.assertTrue(pak.enabled)
         self.assertFalse(mac.enabled)
         self.assertFalse(pi.enabled)
+
+    def test_pi_auto_enables_with_two_pi_credentials(self) -> None:
+        # Unset ENABLE_PI + both required secrets -> enabled (no PI_DATABASE_URL needed)
+        two_secrets = {
+            "PI_DISCORD_TOKEN": "tok",
+            "PI_MCP_AUTH_TOKEN": "auth",
+        }
+        self.assertTrue(HostConfig.from_env(two_secrets, load_env_file=False).get_bot("pi").enabled)  # type: ignore[union-attr]
+
+        # Incomplete creds (missing either or blank) -> disabled
+        for incomplete in (
+            {"PI_DISCORD_TOKEN": "tok"},
+            {"PI_MCP_AUTH_TOKEN": "auth"},
+            {"PI_DISCORD_TOKEN": "tok", "PI_MCP_AUTH_TOKEN": "   "},
+        ):
+            self.assertFalse(HostConfig.from_env(incomplete, load_env_file=False).get_bot("pi").enabled)  # type: ignore[union-attr]
+
+        # Explicit ENABLE_PI=false overrides even when both secrets are present
+        override_env = {**two_secrets, "ENABLE_PI": "false"}
+        self.assertFalse(HostConfig.from_env(override_env, load_env_file=False).get_bot("pi").enabled)  # type: ignore[union-attr]
+
+        # Explicit ENABLE_PI=true with incomplete creds fails closed
+        unsafe_env = {"ENABLE_PI": "true", "PI_DISCORD_TOKEN": "tok"}
+        self.assertFalse(HostConfig.from_env(unsafe_env, load_env_file=False).get_bot("pi").enabled)  # type: ignore[union-attr]
+
+        # Explicit ENABLE_PI=true with both secrets -> enabled
+        explicit_ok = {**two_secrets, "ENABLE_PI": "true"}
+        self.assertTrue(HostConfig.from_env(explicit_ok, load_env_file=False).get_bot("pi").enabled)  # type: ignore[union-attr]
+
+    def test_macrion_auto_enables_with_scoped_or_legacy_keys_and_fails_closed(self) -> None:
+        # Missing or incomplete keys (and PAK's DISCORD_TOKEN must never count) -> disabled
+        for incomplete in (
+            {},
+            {"DISCORD_TOKEN": "pak-only", "DISCORD_GUILD_ID": "111", "DISCORD_LOG_CHANNEL_ID": "222"},
+            {"MACRION_DISCORD_BOT_TOKEN": "tok", "MACRION_DISCORD_GUILD_ID": "111"},
+            {"DISCORD_BOT_TOKEN": "tok", "DISCORD_GUILD_ID": "111", "DISCORD_LOG_CHANNEL_ID": "   "},
+        ):
+            self.assertFalse(HostConfig.from_env(incomplete, load_env_file=False).get_bot("macrion-jr").enabled)  # type: ignore[union-attr]
+
+        # Scoped MACRION_* keys -> enabled
+        scoped = {
+            "MACRION_DISCORD_BOT_TOKEN": "mac-tok",
+            "MACRION_DISCORD_GUILD_ID": "111",
+            "MACRION_DISCORD_LOG_CHANNEL_ID": "222",
+        }
+        self.assertTrue(HostConfig.from_env(scoped, load_env_file=False).get_bot("macrion-jr").enabled)  # type: ignore[union-attr]
+
+        # Legacy unprefixed keys -> enabled, and build_macrion_env maps them without PAK DISCORD_TOKEN
+        legacy = {
+            "DISCORD_TOKEN": "pak-tok",
+            "DISCORD_BOT_TOKEN": "legacy-mac-tok",
+            "DISCORD_GUILD_ID": "333",
+            "DISCORD_LOG_CHANNEL_ID": "444",
+        }
+        self.assertTrue(HostConfig.from_env(legacy, load_env_file=False).get_bot("macrion-jr").enabled)  # type: ignore[union-attr]
+        legacy_built = build_macrion_env(legacy, 18002)
+        self.assertEqual(legacy_built["DISCORD_BOT_TOKEN"], "legacy-mac-tok")
+        self.assertEqual(legacy_built["DISCORD_GUILD_ID"], "333")
+        self.assertEqual(legacy_built["DISCORD_LOG_CHANNEL_ID"], "444")
+        self.assertNotIn("DISCORD_TOKEN", legacy_built)
+
+        # Prefixed MACRION_* takes precedence over legacy unprefixed keys
+        mixed = {**legacy, "MACRION_DISCORD_BOT_TOKEN": "prefixed-mac-tok"}
+        self.assertEqual(build_macrion_env(mixed, 18002)["DISCORD_BOT_TOKEN"], "prefixed-mac-tok")
+
+        # Explicit ENABLE_MACRION_JR=false -> emergency opt-out even when all 3 keys are present
+        self.assertFalse(
+            HostConfig.from_env({**scoped, "ENABLE_MACRION_JR": "false"}, load_env_file=False).get_bot("macrion-jr").enabled  # type: ignore[union-attr]
+        )
+
+        # Explicit ENABLE_MACRION_JR=true with incomplete config -> fails closed
+        self.assertFalse(
+            HostConfig.from_env(
+                {"ENABLE_MACRION_JR": "true", "DISCORD_BOT_TOKEN": "tok"},
+                load_env_file=False,
+            ).get_bot("macrion-jr").enabled  # type: ignore[union-attr]
+        )
 
     def test_env_scopes_never_leak_across_bots(self) -> None:
         shared_env = {
@@ -83,9 +164,110 @@ class HostConfigAndIsolationTests(unittest.TestCase):
         self.assertEqual(pi_env["PI_BRIDGE_HOST"], "127.0.0.1")
         self.assertEqual(pi_env["PI_BRIDGE_PORT"], "18003")
         self.assertEqual(pi_env["PI_BRIDGE_COHOST"], "false")
+        self.assertNotIn("PI_HOSTED_VOLATILE_STORAGE", pi_env)
         self.assertNotIn("DISCORD_TOKEN", pi_env)
         self.assertNotIn("DATABASE_URL", pi_env)
         self.assertNotIn("MACRION_DISCORD_BOT_TOKEN", pi_env)
+
+        pi_volatile_env = build_pi_env(
+            {"PI_DISCORD_TOKEN": "pi-secret", "PI_MCP_AUTH_TOKEN": "pi-mcp-secret"},
+            18003,
+        )
+        self.assertEqual(pi_volatile_env["PI_HOSTED_VOLATILE_STORAGE"], "1")
+
+    def test_build_pi_env_render_only_pak_dsn_fallback(self) -> None:
+        base = {
+            "PI_DISCORD_TOKEN": "pi-secret",
+            "PI_MCP_AUTH_TOKEN": "pi-mcp-secret",
+            "PAK_DATABASE_URL": "postgresql://pak-user:pass@host:5432/db",
+            "DATABASE_URL": "postgresql://legacy-user:pass@host:5432/db",
+        }
+
+        # Laptop / non-Render: never share PAK DB
+        local_env = build_pi_env(base, 18003)
+        self.assertNotIn("PI_DATABASE_URL", local_env)
+        self.assertEqual(local_env["PI_HOSTED_VOLATILE_STORAGE"], "1")
+
+        # Render PR preview: never attach prod PAK DB
+        pr_env = build_pi_env({**base, "RENDER": "true", "IS_PULL_REQUEST": "true"}, 18003)
+        self.assertNotIn("PI_DATABASE_URL", pr_env)
+        self.assertEqual(pr_env["PI_HOSTED_VOLATILE_STORAGE"], "1")
+
+        # Render live: inherits PAK_DATABASE_URL (or DATABASE_URL fallback)
+        render_env = build_pi_env({**base, "RENDER": "true"}, 18003)
+        self.assertEqual(render_env["PI_DATABASE_URL"], "postgresql://pak-user:pass@host:5432/db")
+        self.assertNotIn("PI_HOSTED_VOLATILE_STORAGE", render_env)
+
+        legacy_render_env = build_pi_env(
+            {
+                "PI_DISCORD_TOKEN": "pi-secret",
+                "PI_MCP_AUTH_TOKEN": "pi-mcp-secret",
+                "DATABASE_URL": "postgresql://legacy-user:pass@host:5432/db",
+                "RENDER": "true",
+            },
+            18003,
+        )
+        self.assertEqual(legacy_render_env["PI_DATABASE_URL"], "postgresql://legacy-user:pass@host:5432/db")
+
+        # Explicit PI_DATABASE_URL always takes precedence
+        explicit_env = build_pi_env(
+            {**base, "RENDER": "true", "PI_DATABASE_URL": "postgresql://explicit-pi/db"},
+            18003,
+        )
+        self.assertEqual(explicit_env["PI_DATABASE_URL"], "postgresql://explicit-pi/db")
+
+    def test_pi_tunnel_config_and_env_isolation(self) -> None:
+        base = {
+            "PI_DISCORD_TOKEN": "pi-tok",
+            "PI_MCP_AUTH_TOKEN": "pi-auth",
+            "PI_TUNNEL_ID": "tunnel_123",
+            "PI_TUNNEL_API_KEY": "sk-tunnel",
+            "PAK_DISCORD_TOKEN": "pak-tok",
+            "PAK_DATABASE_URL": "postgresql://pak/db",
+            "MACRION_DISCORD_BOT_TOKEN": "mac-tok",
+        }
+
+        # Non-Render and Render PR preview never enable production tunnel
+        self.assertFalse(HostConfig.from_env(base, load_env_file=False).get_bot("pi-tunnel").enabled)  # type: ignore[union-attr]
+        self.assertFalse(
+            HostConfig.from_env({**base, "RENDER": "true", "IS_PULL_REQUEST": "true"}, load_env_file=False).get_bot("pi-tunnel").enabled  # type: ignore[union-attr]
+        )
+        # Missing tunnel creds or ENABLE_PI=false -> disabled
+        self.assertFalse(
+            HostConfig.from_env({"RENDER": "true", "PI_DISCORD_TOKEN": "t", "PI_MCP_AUTH_TOKEN": "a"}, load_env_file=False).get_bot("pi-tunnel").enabled  # type: ignore[union-attr]
+        )
+        self.assertFalse(
+            HostConfig.from_env({**base, "RENDER": "true", "ENABLE_PI": "false"}, load_env_file=False).get_bot("pi-tunnel").enabled  # type: ignore[union-attr]
+        )
+
+        # Render live with all creds -> enabled, targets loopback /mcp, isolated env
+        cfg = HostConfig.from_env({**base, "RENDER": "true"}, load_env_file=False)
+        tunnel_spec = cfg.get_bot("pi-tunnel")
+        self.assertIsNotNone(tunnel_spec)
+        assert tunnel_spec is not None
+        self.assertTrue(tunnel_spec.enabled)
+        self.assertEqual(tunnel_spec.ready_url, "http://127.0.0.1:18003/health")
+        assert tunnel_spec.command is not None
+        self.assertIn("url=http://127.0.0.1:18003/mcp,channel=main", tunnel_spec.command)
+        self.assertNotIn("sk-tunnel", " ".join(tunnel_spec.command))
+        self.assertNotIn("pi-auth", " ".join(tunnel_spec.command))
+
+        t_env = build_pi_tunnel_env(base, 18003)
+        self.assertEqual(t_env["CONTROL_PLANE_TUNNEL_ID"], "tunnel_123")
+        self.assertEqual(t_env["CONTROL_PLANE_API_KEY"], "sk-tunnel")
+        self.assertEqual(t_env["PI_MCP_AUTH_HEADER"], "Bearer pi-auth")
+        self.assertEqual(t_env["MCP_EXTRA_HEADERS"], "Authorization: env:PI_MCP_AUTH_HEADER")
+        self.assertEqual(t_env["MCP_OAUTH_DISCOVERY"], "disabled")
+        self.assertEqual(t_env["HEALTH_LISTEN_ADDR"], "127.0.0.1:0")
+        for forbidden in (
+            "PI_DISCORD_TOKEN",
+            "PAK_DISCORD_TOKEN",
+            "PAK_DATABASE_URL",
+            "MACRION_DISCORD_BOT_TOKEN",
+            "DISCORD_TOKEN",
+            "DATABASE_URL",
+        ):
+            self.assertNotIn(forbidden, t_env)
 
 
 class HostSupervisorIsolationTests(unittest.IsolatedAsyncioTestCase):
@@ -148,6 +330,62 @@ class HostSupervisorIsolationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(pak_sup.pid)
         finally:
             await manager.close()
+
+    async def test_pi_tunnel_waits_for_pi_health_and_isolates_failures(self) -> None:
+        ready_flag = {"ok": False}
+
+        async def pi_health(_req: web.Request) -> web.Response:
+            return web.json_response({"status": "ok"}, status=200 if ready_flag["ok"] else 503)
+
+        health_app = web.Application()
+        health_app.router.add_get("/health", pi_health)
+        runner = web.AppRunner(health_app)
+        await runner.setup()
+        site = web.TCPSite(runner, host="127.0.0.1", port=0)
+        await site.start()
+        assert site._server is not None
+        pi_port = int(site._server.sockets[0].getsockname()[1])
+
+        tunnel_spec = BotSpec(
+            name="pi-tunnel",
+            module="tunnel-client",
+            working_dir=REPO_ROOT,
+            internal_port=pi_port,
+            enabled=True,
+            env_builder=build_pi_tunnel_env,
+            ready_url=f"http://127.0.0.1:{pi_port}/health",
+        )
+        host_cfg = HostConfig(
+            max_restarts=1,
+            restart_window_seconds=60.0,
+            initial_backoff_seconds=0.05,
+            max_backoff_seconds=0.1,
+            shutdown_timeout_seconds=2.0,
+            bots=(tunnel_spec,),
+        )
+        sup = BotProcessSupervisor(
+            tunnel_spec,
+            host_cfg,
+            base_env={},
+            command_override=(sys.executable, "-c", "import sys; sys.exit(1)"),
+        )
+        sup.start()
+        try:
+            await asyncio.sleep(0.35)
+            # Still waiting for 200 -> has not spawned/failed yet
+            self.assertEqual(sup.state, "starting")
+            self.assertEqual(sup.total_restarts, 0)
+
+            ready_flag["ok"] = True
+            for _ in range(40):
+                if sup.state == "failed":
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(sup.state, "failed")
+            self.assertEqual(sup.total_restarts, 1)
+        finally:
+            await sup.stop()
+            await runner.cleanup()
 
 
 class HostRoutingSmokeTests(unittest.IsolatedAsyncioTestCase):
@@ -274,6 +512,56 @@ class HostRoutingSmokeTests(unittest.IsolatedAsyncioTestCase):
         # Pi /pi-mcp/health
         phealth = await self.client.get("/pi-mcp/health")
         self.assertEqual(phealth.status, 200)
+
+        # When production pi-tunnel is enabled, raw public /pi-mcp/* routes return 404 while / and /health stay 200
+        tunnel_spec = BotSpec("pi-tunnel", "tunnel-client", REPO_ROOT, 18003, True, build_pi_tunnel_env)
+        self.manager.supervisors["pi-tunnel"] = BotProcessSupervisor(tunnel_spec, self.manager.config, base_env={})
+        self.assertEqual((await self.client.get("/pi-mcp/health")).status, 404)
+        self.assertEqual((await self.client.post("/pi-mcp/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})).status, 404)
+        self.assertEqual((await self.client.get("/health")).status, 200)
+
+    async def test_pi_two_secret_offline_startup_and_ephemeral_sqlite_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "ephemeral_pi.sqlite3"
+            env = {
+                "PI_DISCORD_TOKEN": "two-secret-discord-token",
+                "PI_MCP_AUTH_TOKEN": "two-secret-mcp-auth",
+                "PI_STATE_PATH": str(state_file),
+            }
+            host_cfg = HostConfig.from_env(env, load_env_file=False)
+            self.assertTrue(host_cfg.get_bot("pi").enabled)  # type: ignore[union-attr]
+
+            with patch.dict(os.environ, env, clear=True):
+                pi_cfg = PiBridgeConfig.from_env(load_dotenv=False)
+            self.assertIsNone(pi_cfg.database_url)
+            self.assertEqual(pi_cfg.state_path, state_file)
+
+            store = SqliteBridgeStore(pi_cfg.state_path)
+            await store.connect()
+            self.assertTrue(state_file.is_file())
+            await store.upsert_subscription(
+                SubscriptionRecord(
+                    id="sub_ephemeral",
+                    principal="pi-owner",
+                    event_name="discord.message.received",
+                    arguments={},
+                    arguments_json=canonical_json({}),
+                    callback_url="https://example.com/hook",
+                    signing_secret="whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+                    previous_secret=None,
+                    previous_secret_expires_at=None,
+                    expires_at=None,
+                )
+            )
+            self.assertEqual(len(await store.list_active_subscriptions("discord.message.received")), 1)
+            await store.close()
+
+            # Simulate ephemeral filesystem loss on Render restart/redeploy
+            state_file.unlink()
+            reopened = SqliteBridgeStore(pi_cfg.state_path)
+            await reopened.connect()
+            self.assertEqual(await reopened.list_active_subscriptions("discord.message.received"), [])
+            await reopened.close()
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ DEFAULT_EVENT_CONFIG_PATH = PACKAGE_DIR / "events_config.json"
 DEFAULT_STATE_PATH = REPO_ROOT / "data" / "pi_bridge.sqlite3"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+HOSTED_VOLATILE_MAX_SUBSCRIPTION_TTL_MS = 15 * 60 * 1000
+DEFAULT_OWNER_USER_IDS = frozenset({1230848174218940416})
 
 
 def load_dotenv_if_present(path: Path = DEFAULT_DOTENV_PATH) -> None:
@@ -83,9 +85,9 @@ class PiBridgeConfig:
     cohost_prefix: str = "/pi-mcp"
     allowed_guild_ids: frozenset[int] = field(default_factory=frozenset)
     allowed_channel_ids: frozenset[int] = field(default_factory=frozenset)
-    owner_user_ids: frozenset[int] = field(default_factory=frozenset)
-    allow_owner_dms: bool = False
-    writes_enabled: bool = False
+    owner_user_ids: frozenset[int] = DEFAULT_OWNER_USER_IDS
+    allow_owner_dms: bool = True
+    writes_enabled: bool = True
     admin_enabled: bool = False
     manageable_role_ids: frozenset[int] = field(default_factory=frozenset)
     editable_channel_ids: frozenset[int] = field(default_factory=frozenset)
@@ -98,6 +100,7 @@ class PiBridgeConfig:
     verification_cache_ttl_seconds: int = 3600
     secret_rotation_grace_seconds: int = 300
     allow_insecure_local_callbacks: bool = False
+    volatile_max_subscription_ttl_ms: int | None = None
 
     def __repr__(self) -> str:
         return (
@@ -136,6 +139,10 @@ class PiBridgeConfig:
         event_config_path = Path(event_cfg_raw) if event_cfg_raw else DEFAULT_EVENT_CONFIG_PATH
 
         database_url = os.getenv("PI_DATABASE_URL", "").strip() or None
+        hosted_volatile = _read_bool("PI_HOSTED_VOLATILE_STORAGE", False) and database_url is None
+        volatile_max_ttl_ms = HOSTED_VOLATILE_MAX_SUBSCRIPTION_TTL_MS if hosted_volatile else None
+
+        owner_ids = _read_int_set("PI_OWNER_USER_IDS") or DEFAULT_OWNER_USER_IDS
 
         return cls(
             discord_token=discord_token,
@@ -146,9 +153,9 @@ class PiBridgeConfig:
             cohost_prefix=cohost_prefix,
             allowed_guild_ids=_read_int_set("PI_ALLOWED_GUILD_IDS"),
             allowed_channel_ids=_read_int_set("PI_ALLOWED_CHANNEL_IDS"),
-            owner_user_ids=_read_int_set("PI_OWNER_USER_IDS"),
-            allow_owner_dms=_read_bool("PI_ALLOW_OWNER_DMS", False),
-            writes_enabled=_read_bool("PI_WRITES_ENABLED", False),
+            owner_user_ids=owner_ids,
+            allow_owner_dms=_read_bool("PI_ALLOW_OWNER_DMS", True),
+            writes_enabled=_read_bool("PI_WRITES_ENABLED", True),
             admin_enabled=_read_bool("PI_ADMIN_ENABLED", False),
             manageable_role_ids=_read_int_set("PI_MANAGEABLE_ROLE_IDS"),
             editable_channel_ids=_read_int_set("PI_EDITABLE_CHANNEL_IDS"),
@@ -171,4 +178,5 @@ class PiBridgeConfig:
                 "PI_SECRET_ROTATION_GRACE_SECONDS", 300, minimum=0, maximum=3600
             ),
             allow_insecure_local_callbacks=False,
+            volatile_max_subscription_ttl_ms=volatile_max_ttl_ms,
         )

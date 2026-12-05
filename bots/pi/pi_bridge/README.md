@@ -4,9 +4,9 @@ Isolated private Discord MCP bridge for Pi, supporting Streamable HTTP (`initial
 
 ## Isolation Guarantees
 
-- **Separate credentials & database:** `pi_bridge` reads only `PI_*` environment variables (`PI_DISCORD_TOKEN`, `PI_MCP_AUTH_TOKEN`, `PI_DATABASE_URL`, `PI_STATE_PATH`). It never reads PAK's `DISCORD_TOKEN` or `DATABASE_URL`.
-- **Safe defaults:** `PI_WRITES_ENABLED=false`, `PI_ADMIN_ENABLED=false`, `PI_ALLOW_OWNER_DMS=false`, `PI_BRIDGE_COHOST=false`.
-- **No bot loops:** Ignores all bot and webhook messages; only dispatches gateway events on direct bot mentions, explicit replies to bot-authored messages (even when ping is suppressed), or allowlisted owner DMs (when `PI_ALLOW_OWNER_DMS=true`).
+- **Separate Discord credentials & scoped storage:** `pi_bridge` reads only `PI_*` environment variables and never receives PAK's `DISCORD_TOKEN`. On Render live (`RENDER=true`, non-PR), `host` passes PAK's effective `PAK_DATABASE_URL` / `DATABASE_URL` to `pi` as `PI_DATABASE_URL` when no explicit `PI_DATABASE_URL` is set; the Pi process shares that Postgres credential solely to persist Pi state in its own private `pi_bridge.state` table, and its MCP tool interface provides no general DB or SQL access. Locally, `pi_bridge` uses `data/pi_bridge.sqlite3` without touching PAK's database.
+- **Permission-based scope & safe defaults:** No guild/channel allowlist IDs or admin env gates are required. Discord's actual permissions and role hierarchy govern read, send, edit/delete message, role management, and channel/category management (private threads, bulk purge, and channel/category/server/role deletion are excluded). `PI_ALLOW_OWNER_DMS=false` by default, mass mentions are blocked, `PI_WRITES_ENABLED=false` remains an emergency read-only switch, and explicit legacy `PI_ALLOWED_GUILD_IDS` / `PI_ALLOWED_CHANNEL_IDS` still narrow access if configured.
+- **No bot loops & owner-only inbound defaults:** Ignores all bot and webhook messages. By default, only Vibhor's configured owner account (`1230848174218940416`) creates inbound events via guild `@mentions` or 1:1 DMs (`discord_reply_owner_dm` replies only to a verified incoming 1:1 owner DM). Non-owner mentions, ordinary replies, questions, and normal chatter are blocked unless an explicit channel-scoped or sender-scoped override rule is set via `discord_set_event_rule` (with optional TTL/UTC expiry, e.g. 7 days, and `mute` precedence). Default debounce suppresses repeat wakes from the same sender/channel for 30s and caps a channel at 6 wakes/minute (owner DMs isolated; configurable via `discord_set_debounce_config`).
 - **Mass mentions disabled:** `discord_send_message` forces `AllowedMentions(everyone=False, roles=False, users=True, replied_user=True)`.
 - **No perpetual message storage:** Only subscription metadata, verification cache, mute rules, and rate-limit rules are persisted (`SqliteBridgeStore` locally, `PostgresBridgeStore` with `pi_bridge/migrations/001_pi_bridge.sql` when `PI_DATABASE_URL` is set).
 
@@ -14,8 +14,8 @@ Isolated private Discord MCP bridge for Pi, supporting Streamable HTTP (`initial
 
 1. Create a **separate** Discord application & bot for Pi in the Discord Developer Portal.
 2. Under **Bot → Privileged Gateway Intents**, enable **Message Content Intent** (required by Discord API v10 to read `message.content` in guild channels for mention/reply triggers and history).
-3. Invite the bot only to your target test/private server(s) with minimal permissions (View Channels, Read Message History, and optionally Send Messages / Manage Roles / Manage Channels only if enabling those tools).
-4. Set `PI_DISCORD_TOKEN`, `PI_ALLOWED_GUILD_IDS`, and `PI_ALLOWED_CHANNEL_IDS` in `.env` (never commit `.env`).
+3. Invite the bot only to your target test/private server(s) with minimal permissions (View Channels, Read Message History, and Send Messages in channels where it should participate).
+4. Set only `PI_DISCORD_TOKEN` and `PI_MCP_AUTH_TOKEN` in `.env` (never commit `.env`). No PostgreSQL database is required.
 
 ## Laptop Launch & OpenAI Secure MCP Tunnel (`tunnel-client`)
 
@@ -60,13 +60,14 @@ The official `openai/tunnel-client` supports injecting static upstream headers f
    - Select your Secure MCP Tunnel (`tunnel_...`).
    - Because `pi_bridge` does not implement OAuth 2.0 / Dynamic Client Registration and `tunnel-client` is configured with `sample_mcp_remote_no_auth` + `MCP_EXTRA_HEADERS`, select **No authentication** in the ChatGPT connector UI.
    - Access to the tunnel is enforced by OpenAI's private tunnel permissions (Organization Roles / Groups), and `tunnel-client` supplies the `Authorization: Bearer ...` header locally to `http://127.0.0.1:8765/mcp`.
+   - **Refreshing the plugin tool list & subscription migration:** After updating or restarting `pi_bridge`, open your connector in `https://chatgpt.com/#settings/Connectors` and click **Refresh** so ChatGPT re-calls `tools/list` and loads newly added tools (`discord_reply_owner_dm`, `discord_list_event_rules`, `discord_set_event_rule`, `discord_remove_event_rule`, `discord_get_debounce_config`, `discord_set_debounce_config`). Existing `discord.message.received` subscriptions remain compatible (`trigger_type` also accepts `"question"` when enabled by a rule).
 
 ## Render Single-PORT Cohosting (Opt-In)
 
 Cohosting is **off by default** (`PI_BRIDGE_COHOST=false`). When enabled on Render (`PI_BRIDGE_COHOST=true`) alongside `PI_DISCORD_TOKEN` and `PI_MCP_AUTH_TOKEN`:
 - Routes are mounted on PAK's single-PORT `aiohttp` server at `/pi-mcp/mcp` and `/pi-mcp/health` (configurable via `PI_BRIDGE_COHOST_PREFIX`).
 - `PiDiscordBot` runs in an independent background task with isolated error handling so a Pi bridge failure does not crash PAK.
-- For persistent subscriptions across Render redeploys, provision a separate Postgres database (or schema) and set `PI_DATABASE_URL` (run `pi_bridge/migrations/001_pi_bridge.sql`).
+- **Single private Postgres table on Render (`pi_bridge.state`):** `PostgresBridgeStore.connect()` idempotently creates the `pi_bridge` schema and `pi_bridge.state` table on startup (`statement_cache_size=0`, small pool, rules/debounce cached in memory) without touching PAK's `public` tables or requiring extra Postgres roles or manual SQL. Without `PI_DATABASE_URL` (laptop SQLite or Render PR previews), dynamic rules/subscriptions are best-effort on ephemeral storage and reset on restart/redeploy, failing closed to the static owner-only code default (`cursor: null`, no replay).
 
 ## Authentication & Render OAuth Plan
 
@@ -76,5 +77,5 @@ Cohosting is **off by default** (`PI_BRIDGE_COHOST=false`). When enabled on Rend
 ## Known Limitations
 
 - **No replay (`cursor: null`):** Missed Discord gateway events during server restarts are not replayed.
-- **Channel/Role tools require explicit allowlists:** `discord_manage_member_role` requires `PI_MANAGEABLE_ROLE_IDS` and `discord_edit_channel_metadata` requires `PI_EDITABLE_CHANNEL_IDS` (fail-closed when empty).
+- **No destructive server/channel/role deletion or bulk purge:** Only single-message deletion (`discord_delete_message`), bot-authored message editing (`discord_edit_message`), role creation/editing/assignment, and channel/category creation/editing/permission-overwrites are exposed, all bounded by Discord's native permissions and role hierarchy.
 - **Live Discord & OpenAI Dot verification:** Tested offline with mock Discord objects and local HTTP test servers; live verification requires your private `PI_DISCORD_TOKEN` and OpenAI plugin/Dot callback.

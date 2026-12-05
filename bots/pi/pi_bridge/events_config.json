@@ -17,8 +17,8 @@
           },
           "trigger_type": {
             "type": "string",
-            "enum": ["mention", "reply", "owner_dm"],
-            "description": "Optional trigger filter: direct bot mention, reply to bot message, or owner DM."
+            "enum": ["mention", "reply", "question", "owner_dm"],
+            "description": "Optional trigger filter: direct bot mention, reply to bot message, question (when allowed by rule), or owner DM."
           },
           "include_owner_dm": {
             "type": "boolean",
@@ -32,7 +32,7 @@
         "properties": {
           "trigger_type": {
             "type": "string",
-            "enum": ["mention", "reply", "owner_dm"]
+            "enum": ["mention", "reply", "question", "owner_dm"]
           },
           "guild_id": { "type": ["string", "null"] },
           "channel_id": { "type": "string" },

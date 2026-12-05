@@ -340,8 +340,8 @@ class PiMcpServer:
                 raise McpJsonRpcError(-32003, "Requested channel_id is outside bridge allowlist.")
 
         if "trigger_type" in arguments:
-            if arguments["trigger_type"] not in {"mention", "reply", "owner_dm"}:
-                raise McpJsonRpcError(-32602, "trigger_type must be one of mention, reply, owner_dm.")
+            if arguments["trigger_type"] not in {"mention", "reply", "question", "owner_dm"}:
+                raise McpJsonRpcError(-32602, "trigger_type must be one of mention, reply, question, owner_dm.")
 
         if "include_owner_dm" in arguments and not isinstance(arguments["include_owner_dm"], bool):
             raise McpJsonRpcError(-32602, "include_owner_dm must be a boolean.")
@@ -403,16 +403,30 @@ class PiMcpServer:
                 now + timedelta(seconds=self.config.verification_cache_ttl_seconds),
             )
 
+        volatile_cap = (
+            self.config.volatile_max_subscription_ttl_ms
+            if self.config.database_url is None
+            else None
+        )
         expires_at: datetime | None
         if "ttlMs" in params and params["ttlMs"] is None:
-            expires_at = None
+            if volatile_cap is not None:
+                granted_ms = max(self.config.min_subscription_ttl_ms, volatile_cap)
+                expires_at = now + timedelta(milliseconds=granted_ms)
+            else:
+                expires_at = None
         else:
             raw_ttl = params.get("ttlMs", self.config.default_subscription_ttl_ms)
             if not isinstance(raw_ttl, int) or raw_ttl <= 0:
                 raise McpJsonRpcError(-32602, "ttlMs must be a positive integer or null.")
+            max_allowed_ms = (
+                min(self.config.max_subscription_ttl_ms, volatile_cap)
+                if volatile_cap is not None
+                else self.config.max_subscription_ttl_ms
+            )
             granted_ms = max(
                 self.config.min_subscription_ttl_ms,
-                min(raw_ttl, self.config.max_subscription_ttl_ms),
+                min(raw_ttl, max_allowed_ms),
             )
             expires_at = now + timedelta(milliseconds=granted_ms)
 
@@ -495,6 +509,15 @@ class PiMcpServer:
 
         if not await self.store.check_and_record_rate_limit(f"sender:{author_id}"):
             LOGGER.debug("Skipping rate-limited sender %s", author_id)
+            return 0
+
+        allowed_dispatch, suppress_reason = await self.store.check_and_record_dispatch(
+            author_id,
+            channel_id,
+            is_dm=is_dm,
+        )
+        if not allowed_dispatch:
+            LOGGER.debug("Debounced/throttled event (%s) for sender %s in channel %s", suppress_reason, author_id, channel_id)
             return 0
 
         subs = await self.store.list_active_subscriptions(event_name)

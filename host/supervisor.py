@@ -6,6 +6,8 @@ import logging
 import sys
 import time
 from typing import Any, Callable, Mapping
+import urllib.error
+import urllib.request
 
 from .config import BotSpec, HostConfig
 
@@ -80,7 +82,27 @@ class BotProcessSupervisor:
     def _build_command(self) -> tuple[str, ...]:
         if self.command_override is not None:
             return self.command_override
+        if self.spec.command is not None:
+            return self.spec.command
         return (self.python_executable, "-m", self.spec.module)
+
+    @staticmethod
+    def _probe_http_ok(url: str) -> bool:
+        try:
+            with urllib.request.urlopen(url, timeout=1.0) as resp:
+                return int(resp.status) == 200
+        except (urllib.error.URLError, OSError, ValueError):
+            return False
+
+    async def _wait_for_ready_url(self, url: str) -> bool:
+        while not self._stopping:
+            if await asyncio.to_thread(self._probe_http_ok, url):
+                return True
+            try:
+                await asyncio.sleep(0.25)
+            except asyncio.CancelledError:
+                return False
+        return False
 
     def _prune_restart_window(self, now: float) -> None:
         cutoff = now - self.host_config.restart_window_seconds
@@ -90,6 +112,11 @@ class BotProcessSupervisor:
     async def _run_loop(self) -> None:
         while not self._stopping:
             self.state = "starting"
+            if self.spec.ready_url:
+                ready = await self._wait_for_ready_url(self.spec.ready_url)
+                if not ready or self._stopping:
+                    self.state = "stopped"
+                    return
             cmd = self._build_command()
             env = self.spec.env_builder(self.base_env, self.spec.internal_port)
             try:
