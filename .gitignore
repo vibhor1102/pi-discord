@@ -13,3 +13,5 @@ __pycache__/
 data/
 *.sqlite3
 bots/pak/bot/local_settings.py
+pi/pak/local_settings.py
+pi/local_profile.py

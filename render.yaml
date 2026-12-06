@@ -4,27 +4,19 @@ services:
     runtime: python
     plan: free
     buildCommand: ./scripts/render_build.sh
-    startCommand: python -m host
+    startCommand: python -m pi
     healthCheckPath: /health
     autoDeployTrigger: "off"
     envVars:
-      - key: PAK_DISCORD_TOKEN
+      - key: DISCORD_TOKEN
         sync: false
-      - key: PAK_DATABASE_URL
+      - key: DATABASE_URL
         sync: false
-      - key: PAK_COC_TOKENS
+      - key: COC_TOKENS
         sync: false
-      - key: PAK_COC_EMAIL
+      - key: COC_EMAIL
         sync: false
-      - key: PAK_COC_PASSWORD
-        sync: false
-      - key: MACRION_DISCORD_BOT_TOKEN
-        sync: false
-      - key: MACRION_DISCORD_GUILD_ID
-        sync: false
-      - key: MACRION_DISCORD_LOG_CHANNEL_ID
-        sync: false
-      - key: PI_DISCORD_TOKEN
+      - key: COC_PASSWORD
         sync: false
       - key: PI_MCP_AUTH_TOKEN
         sync: false

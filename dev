@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from host.dev import main
+from pi.host.dev import main
 
 if __name__ == "__main__":
     raise SystemExit(main())

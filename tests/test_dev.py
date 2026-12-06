@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 
-from host.dev import (
+from pi.host.dev import (
     build_tunnel_client_env,
     load_env_mapping,
     parse_cli_overrides,
@@ -140,7 +140,7 @@ class DevRunnerTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(len(spawned), 1)
-        self.assertEqual(spawned[0][0][1:], ["-m", "host"])
+        self.assertEqual(spawned[0][0][1:], ["-m", "pi.host"])
         self.assertEqual(spawned[0][1]["HOST_BIND"], "127.0.0.1")
         self.assertEqual(spawned[0][1]["ENABLE_PI"], "false")
 
@@ -150,7 +150,7 @@ class DevRunnerTests(unittest.TestCase):
 
         def fake_popen(cmd, **kwargs):
             spawned.append((list(cmd), dict(kwargs["env"])))
-            if cmd[1:] == ["-m", "host"]:
+            if cmd[1:] == ["-m", "pi.host"]:
                 events.append("spawn_host")
                 return _FakeProc(1001, polls=[None, 0])
             events.append("spawn_tunnel")

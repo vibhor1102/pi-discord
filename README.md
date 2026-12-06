@@ -1,33 +1,36 @@
-# discord-bots
+# Pi
 
-Private monorepo hosting multiple independent Discord bots behind one shared Render Free (512 MiB) web service.
+A Discord bot for Clash of Clans rosters, member logs, and server assistance.
 
 ## Layout
 
-- `bots/pak/` — PAK-Originals Clash of Clans clan bot (`python -m bot`)
-- `bots/macrion-jr/` — Macrion Jr. member join/departure logger (`python -m macrion_jr`, GPL-3.0-or-later)
-- `bots/pi/` — Isolated Pi Discord MCP bridge (`python -m pi_bridge`)
-- `host/` — Lightweight `aiohttp` reverse proxy and bounded subprocess supervisor (`python -m host`)
-- `tests/` — Host routing, env-isolation, and crash-isolation tests
+- `pi/` — Root unified application package (`python -m pi`, with `python -m host` compatibility shim)
+  - `pi/host/` — `aiohttp` reverse proxy, bounded subprocess supervisor, and `./dev` runner
+  - `pi/unified_bot.py` — Single unified Discord Gateway client (`UnifiedDiscordBot`)
+  - `pi/pak/` — Clash of Clans / FWA / roster watcher feature module
+  - `pi/macrion/` — Macrion Jr. member join/departure logger feature module (GPL-3.0-or-later)
+  - `pi/bridge/` — Discord / MCP bridge feature module (`python -m pi --test` / `./dev --only pi` for isolated Pi Test)
+  - `pi/env.py` — Single root `.env` loader (existing process env always takes precedence)
+- `host/` — Thin compatibility shim preserving `python -m host` for Render dashboards
+- `tests/` — Unified offline test suite (`tests/test_host.py`, `tests/test_dev.py`, `tests/test_pi_bridge.py`, `tests/pak/`, `tests/macrion/`)
 
-## Architecture & Isolation
+## Architecture & Consolidation
 
-- **Separate Python processes:** `host` spawns each enabled bot in its own subprocess (`asyncio.create_subprocess_exec`) with a strictly filtered environment.
-- **No Discord token cross-leakage:** `pak` only receives `PAK_*` (or legacy unprefixed PAK keys), `macrion-jr` only receives `MACRION_*` (or legacy `DISCORD_BOT_TOKEN`/`DISCORD_GUILD_ID`/`DISCORD_LOG_CHANNEL_ID`), and `pi` only receives `PI_*`—except on Render live (`RENDER=true`, non-PR), where `host` forwards the effective `PAK_DATABASE_URL` / `DATABASE_URL` to `pi` as `PI_DATABASE_URL` if no explicit `PI_DATABASE_URL` is set. Pi's tool interface provides no general DB or SQL access. Laptop `./dev` never shares PAK's database with Pi.
-- **Crash isolation & bounded restarts:** Each bot has independent exponential backoff (`HOST_INITIAL_BACKOFF_SECONDS` to `HOST_MAX_BACKOFF_SECONDS`) and a bounded restart budget (`HOST_MAX_RESTARTS` within `HOST_RESTART_WINDOW_SECONDS`). A failing `pi` or `macrion-jr` process stops restarting after exhausting its budget and never takes down `pak` or the host.
-- **Safe defaults & credential-based auto-enable:** PAK defaults to enabled. When `ENABLE_MACRION_JR` is unset, Macrion Jr auto-starts only if all three required settings (`MACRION_DISCORD_BOT_TOKEN` / `DISCORD_BOT_TOKEN`, `MACRION_DISCORD_GUILD_ID` / `DISCORD_GUILD_ID`, and `MACRION_DISCORD_LOG_CHANNEL_ID` / `DISCORD_LOG_CHANNEL_ID`) are nonblank; **keep the old standalone `macrion-bot` service suspended when the same token is used** so only one Gateway listener runs. When `ENABLE_PI` is unset, Pi auto-starts only if both `PI_DISCORD_TOKEN` and `PI_MCP_AUTH_TOKEN` are nonblank. `ENABLE_PAK=false`, `ENABLE_MACRION_JR=false`, and `ENABLE_PI=false` remain optional emergency opt-outs, and `true` with incomplete credentials fails closed.
+- **Single unified Discord Gateway client:** `host` spawns one `unified` subprocess (`python -m host.unified_bot`) that logs into Discord once using canonical `DISCORD_TOKEN` (legacy alias `PAK_DISCORD_TOKEN`, failing closed if both are set with different values and never falling back to `PI_DISCORD_TOKEN` or `MACRION_DISCORD_BOT_TOKEN`). Pi Test remains a separate Discord app/token for standalone local testing (`python -m pi_bridge`).
+- **Strict guild scoping:** PAK slash commands and roster alerts are scoped strictly to `PAK_GUILD_ID` (global command sync is disabled and PAK fails closed if `PAK_GUILD_ID` is missing). Macrion Jr logs join/leave embeds only for `MACRION_DISCORD_GUILD_ID` into `MACRION_DISCORD_LOG_CHANNEL_ID`.
+- **Safe defaults & credential-based auto-enable:** PAK defaults to enabled (`ENABLE_PAK=true`, requires `PAK_GUILD_ID` and `DATABASE_URL`). When `ENABLE_MACRION_JR` is unset, Macrion Jr auto-enables when `MACRION_DISCORD_GUILD_ID` (or `DISCORD_GUILD_ID`) and `MACRION_DISCORD_LOG_CHANNEL_ID` (or `DISCORD_LOG_CHANNEL_ID`) are nonblank. When `ENABLE_PI` is unset, Pi auto-enables when `PI_MCP_AUTH_TOKEN` is nonblank. `ENABLE_*=false` remains an emergency opt-out, and `true` with incomplete credentials fails closed.
 - **Pi storage & Render persistence:** On laptop `./dev`, Pi uses local SQLite (`data/pi_bridge.sqlite3`) for MCP Events subscriptions, verification cache, inbound rules, debounce settings, and owner DM state (no Discord message bodies). On Render live (`RENDER=true`, non-PR), `host` passes PAK's effective Postgres DSN to `pi` as `PI_DATABASE_URL` (unless overridden), and `PostgresBridgeStore.connect()` idempotently creates and uses a single private `pi_bridge.state` table (never touching PAK's `public` tables). Without `PI_DATABASE_URL` (e.g., PR previews or ephemeral SQLite), dynamic rules and subscriptions are best-effort and reset on restart/redeploy, failing closed to the owner-only code default (`cursor: null`, no missed-event replay).
-- **Pi permission & security boundary:** The bot can read only guild text channels its Discord role can see and read (`View Channel` + `Read Message History`), and send/reply where it has `Send Messages` (use Discord role/channel permissions to scope it). Private threads, DMs (unless explicitly enabled with an owner allowlist), and admin mutations are off by default, and mass mentions are blocked. Optional legacy `PI_ALLOWED_GUILD_IDS` / `PI_ALLOWED_CHANNEL_IDS` / `PI_WRITES_ENABLED=false` still narrow access if set.
-- **512 MiB Free tier:** `host` uses only `aiohttp` (no `discord.py` in the supervisor process), keeping combined RSS comfortably under 512 MiB.
+- **Pi permission & security boundary:** The bot can read only guild text channels, forums, and verified-accessible threads its Discord role can see and read (`View Channel` + `Read Message History`), and send/reply where it has `Send Messages` / `Send Messages in Threads`. Private threads require explicit membership or `Manage Threads`, DMs require `allow_owner_dms` + owner allowlist (verified against the active `self.user.id`), and mass mentions are blocked. Optional `PI_ALLOWED_GUILD_IDS` / `PI_ALLOWED_CHANNEL_IDS` / `PI_WRITES_ENABLED=false` still narrow access if set.
+- **512 MiB Free tier:** `host` uses only `aiohttp` (no `discord.py` in the supervisor process), and `host.unified_bot` runs one `discord.py` Gateway connection instead of three, keeping combined RSS comfortably under 512 MiB.
 
 ## Single-PORT Routing
 
 | Public Route | Target | Notes |
 | --- | --- | --- |
-| `GET /` | `pak` `/` | Preserves `"PAK-Originals bot is awake."` |
-| `GET /health` | `host` + `pak` `/health` | Render health check; preserves PAK health fields + adds `bots` status map |
-| `GET /healthz`, `GET /macrion/healthz` | `macrion-jr` `/healthz` | Preserves Macrion Jr readiness (`200` ready / `503` starting or disabled) |
-| `GET/POST /pi-mcp/mcp`, `GET /pi-mcp/health` | `pi` `/mcp`, `/health` (or `404` when `pi-tunnel` active) | Preserves Pi Bearer auth locally; hidden (`404`) on Render live when `PI_TUNNEL_ID` + `PI_TUNNEL_API_KEY` are set |
+| `GET /` | `unified` `/` | Unified bot status JSON |
+| `GET /health` | `host` + `unified` `/health` | Render health check; preserves health fields + adds `bots` status map |
+| `GET /healthz`, `GET /macrion/healthz` | `unified` `/healthz` | Preserves Macrion Jr readiness (`200` ready / `503` starting or disabled) |
+| `GET/POST /pi-mcp/mcp`, `GET /pi-mcp/health` | `unified` `/mcp`, `/pi-health` (or `404` when `pi-tunnel` active) | Preserves Pi Bearer auth locally; hidden (`404`) on Render live when `PI_TUNNEL_ID` + `PI_TUNNEL_API_KEY` are set |
 
 ## Local Setup & Isolated Launch
 
@@ -84,30 +87,45 @@ Alternatively, run the host alone without tunnel supervision:
 .venv/bin/python -m host
 ```
 
-## Environment Key Prefix Mapping
+## Environment Key Mapping (`current -> new`)
 
-| Source Service | Source Env Key | Monorepo Host Env Key | Subprocess Env Key |
+| Capability | Current Env Key | Canonical Unified Env Key | Notes |
 | --- | --- | --- | --- |
-| PAK-Originals | `DISCORD_TOKEN` | `PAK_DISCORD_TOKEN` (fallback `DISCORD_TOKEN`) | `DISCORD_TOKEN` |
-| PAK-Originals | `DATABASE_URL` | `PAK_DATABASE_URL` (fallback `DATABASE_URL`) | `DATABASE_URL` |
-| PAK-Originals | `COC_TOKENS` | `PAK_COC_TOKENS` (fallback `COC_TOKENS`) | `COC_TOKENS` |
-| PAK-Originals | `COC_EMAIL` | `PAK_COC_EMAIL` (fallback `COC_EMAIL`) | `COC_EMAIL` |
-| PAK-Originals | `COC_PASSWORD` | `PAK_COC_PASSWORD` (fallback `COC_PASSWORD`) | `COC_PASSWORD` |
-| Macrion Jr. | `DISCORD_BOT_TOKEN` | `MACRION_DISCORD_BOT_TOKEN` (fallback `DISCORD_BOT_TOKEN`) | `DISCORD_BOT_TOKEN` |
-| Macrion Jr. | `DISCORD_GUILD_ID` | `MACRION_DISCORD_GUILD_ID` (fallback `DISCORD_GUILD_ID`) | `DISCORD_GUILD_ID` |
-| Macrion Jr. | `DISCORD_LOG_CHANNEL_ID` | `MACRION_DISCORD_LOG_CHANNEL_ID` (fallback `DISCORD_LOG_CHANNEL_ID`) | `DISCORD_LOG_CHANNEL_ID` |
-| Pi Bridge | `PI_DISCORD_TOKEN`, `PI_MCP_AUTH_TOKEN` | `PI_DISCORD_TOKEN`, `PI_MCP_AUTH_TOKEN` | `PI_*` (`PI_BRIDGE_HOST=127.0.0.1`, `PI_BRIDGE_COHOST=false`) |
+| Discord Identity | `PAK_DISCORD_TOKEN` | `DISCORD_TOKEN` | Legacy `PAK_DISCORD_TOKEN` still accepted if `DISCORD_TOKEN` is unset; conflicting values fail closed |
+| PAK Guild Scope | `bot/settings.py` (`DISCORD_GUILD_ID`) | `PAK_GUILD_ID` | Required when PAK is enabled; global slash command registration is disabled |
+| PAK Database | `PAK_DATABASE_URL` | `DATABASE_URL` | `PAK_DATABASE_URL` alias still accepted; forwarded to `PI_DATABASE_URL` on Render live |
+| PAK CoC Auth | `PAK_COC_TOKENS` / `PAK_COC_EMAIL` / `PAK_COC_PASSWORD` | `COC_TOKENS` / `COC_EMAIL` / `COC_PASSWORD` | `PAK_COC_*` aliases still accepted |
+| Macrion Jr. | `MACRION_DISCORD_BOT_TOKEN` | *(removed)* | Uses unified `DISCORD_TOKEN` |
+| Macrion Jr. | `MACRION_DISCORD_GUILD_ID`, `MACRION_DISCORD_LOG_CHANNEL_ID` | `MACRION_DISCORD_GUILD_ID`, `MACRION_DISCORD_LOG_CHANNEL_ID` | Fallback `DISCORD_GUILD_ID` / `DISCORD_LOG_CHANNEL_ID` |
+| Pi Bridge | `PI_DISCORD_TOKEN` | *(removed from unified host)* | Uses unified `DISCORD_TOKEN`; `PI_DISCORD_TOKEN` is only for standalone Pi Test (`python -m pi_bridge`) |
+| Pi Bridge | `PI_MCP_AUTH_TOKEN`, `PI_*` | `PI_MCP_AUTH_TOKEN`, `PI_*` | Runs in-process inside `host.unified_bot` |
 | Pi Tunnel (Render live) | `PI_TUNNEL_ID`, `PI_TUNNEL_API_KEY` | `PI_TUNNEL_ID`, `PI_TUNNEL_API_KEY` | `CONTROL_PLANE_TUNNEL_ID`, `CONTROL_PLANE_API_KEY`, `PI_MCP_AUTH_HEADER` |
 
-On Render live (`RENDER=true`, non-PR), `host` automatically passes PAK's effective `PAK_DATABASE_URL` / `DATABASE_URL` to `pi` as `PI_DATABASE_URL` if no explicit `PI_DATABASE_URL` is configured, and `PostgresBridgeStore.connect()` idempotently creates `pi_bridge.state` on startup—no extra Render env keys or manual SQL steps are needed.
+On Render live (`RENDER=true`, non-PR), `host` automatically passes PAK's effective `PAK_DATABASE_URL` / `DATABASE_URL` to `unified` as `PI_DATABASE_URL` if no explicit `PI_DATABASE_URL` is configured, and `PostgresBridgeStore.connect()` idempotently creates `pi_bridge.state` on startup—no extra Render env keys or manual SQL steps are needed.
+
+## Discord Intents, Permissions & Cutover Checklist
+
+- **Required Gateway Intents (Discord Developer Portal for the unified Pi app):**
+  - `MESSAGE CONTENT INTENT` (required for Pi mention/reply/question detection)
+  - `SERVER MEMBERS INTENT` (required for Macrion Jr join/departure logging)
+- **Required Guild Permissions:**
+  - PAK slash commands & roster alerts in `PAK_GUILD_ID`
+  - Macrion Jr `View Channel`, `Send Messages`, and `Embed Links` in `MACRION_DISCORD_LOG_CHANNEL_ID`
+  - Pi role/channel permissions scoped per server/channel
+- **Production Cutover Checklist:**
+  1. Rename/brand the existing PAK Discord application as **Pi** in Discord Developer Portal and enable both `MESSAGE CONTENT INTENT` and `SERVER MEMBERS INTENT`.
+  2. Ensure the bot is invited to both `PAK_GUILD_ID` and `MACRION_DISCORD_GUILD_ID` with the required permissions.
+  3. Update Render environment variables to canonical `DISCORD_TOKEN`, `PAK_GUILD_ID`, `DATABASE_URL`, `COC_*`, `MACRION_DISCORD_GUILD_ID`, `MACRION_DISCORD_LOG_CHANNEL_ID`, `PI_MCP_AUTH_TOKEN`, `PI_TUNNEL_ID`, `PI_TUNNEL_API_KEY` (and remove `PI_DISCORD_TOKEN` and `MACRION_DISCORD_BOT_TOKEN`).
+  4. Deploy the unified host and verify `/health` reports `bot_ready: true`, `pak_enabled: true`, `macrion_connected: true`, `pi_enabled: true`, and `pi-tunnel` connected.
+  5. **Post-sync global command cleanup:** After guild-scoped slash commands are confirmed working in `PAK_GUILD_ID`, run a deliberate one-time clear of any legacy global slash commands on the retired global scope so duplicate commands do not appear in other servers.
 
 ## Render Configuration (`render.yaml`)
 
 - **Build command:** `./scripts/render_build.sh` (installs `requirements.txt` and downloads + SHA256-verifies official `openai/tunnel-client` v0.0.22 for Linux x86_64 into `.bin/tunnel-client`)
-- **Start command:** `python -m host`
+- **Start command:** `python -m pi` (`python -m host` also preserved as a compatibility shim)
 - **Health check path:** `/health`
 - **Plan:** `free` (single instance)
-- **Production Pi tunnel:** On Render live (`RENDER=true`, non-PR) when `PI_TUNNEL_ID` and `PI_TUNNEL_API_KEY` are set alongside `PI_DISCORD_TOKEN` and `PI_MCP_AUTH_TOKEN`, `host` waits for `pi` `/health` (`200`), supervises `tunnel-client` pointing at `http://127.0.0.1:18003/mcp` with static Bearer indirection, and hides raw public `/pi-mcp/*` routes (`404`).
+- **Production Pi tunnel:** On Render live (`RENDER=true`, non-PR) when `PI_TUNNEL_ID` and `PI_TUNNEL_API_KEY` are set alongside `PI_MCP_AUTH_TOKEN`, `host` waits for `unified` `/pi-health` (`200`), supervises `tunnel-client` pointing at `http://127.0.0.1:18001/mcp` with static Bearer indirection, and hides raw public `/pi-mcp/*` routes (`404`).
 
 ## Adding a Fourth Bot
 
