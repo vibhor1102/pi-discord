@@ -45,6 +45,7 @@ from pi.bridge.webhook import WebhookDeliveryClient
 
 LOGGER = logging.getLogger("pi.unified_bot")
 TEST_SUPABASE_PROJECT_REF = "qnrmtfjxblaqrttszuxt"
+PAK_GLOBAL_RECONCILE_NAMES = frozenset({"average", "roster", "weights"})
 
 
 def is_safe_test_database_url(dsn: str) -> bool:
@@ -394,6 +395,53 @@ class UnifiedDiscordBot(commands.Bot):
         if isinstance(channel, discord.abc.Messageable):
             await channel.send(content)
 
+    async def _reconcile_stale_global_pak_commands(self, verified_names: set[str]) -> None:
+        """Delete only stale global PAK slash commands verified registered per-guild."""
+        try:
+            global_commands = await self.tree.fetch_commands()
+        except discord.DiscordException as exc:
+            LOGGER.warning(
+                "Global slash command reconciliation skipped: failed to fetch global commands (%s).",
+                exc,
+            )
+            return
+
+        matches = [
+            cmd
+            for cmd in global_commands
+            if getattr(cmd, "guild_id", None) is None
+            and getattr(cmd, "type", discord.AppCommandType.chat_input) == discord.AppCommandType.chat_input
+            and cmd.name in verified_names
+        ]
+        if not matches:
+            LOGGER.info(
+                "Global slash command reconciliation: checked %d global command(s), no matches for %s.",
+                len(global_commands),
+                sorted(verified_names),
+            )
+            return
+
+        deleted = 0
+        for cmd in matches:
+            try:
+                await cmd.delete()
+                deleted += 1
+            except discord.DiscordException as exc:
+                LOGGER.warning(
+                    "Failed to delete stale global slash command %r (id=%s): %s",
+                    cmd.name,
+                    getattr(cmd, "id", None),
+                    exc,
+                )
+
+        remaining = len(matches) - deleted
+        LOGGER.info(
+            "Global slash command reconciliation: matched=%d deleted=%d remaining=%d.",
+            len(matches),
+            deleted,
+            remaining,
+        )
+
     async def setup_hook(self) -> None:
         if self.config.pak_enabled:
             assert self.db is not None
@@ -402,11 +450,28 @@ class UnifiedDiscordBot(commands.Bot):
             self.tree.add_command(build_weights_command())
             self.tree.add_command(build_average_command())
             self.tree.add_command(build_roster_command())
+            verified_per_guild: list[set[str]] = []
             for pak_guild in self.config.pak_guilds:
                 guild_obj = discord.Object(id=pak_guild.guild_id)
                 self.tree.copy_global_to(guild=guild_obj)
                 synced = await self.tree.sync(guild=guild_obj)
+                synced_names = {
+                    cmd.name
+                    for cmd in synced
+                    if getattr(cmd, "type", discord.AppCommandType.chat_input)
+                    == discord.AppCommandType.chat_input
+                }
+                verified_per_guild.append(synced_names)
                 LOGGER.info("Synced %s slash commands to PAK guild %s.", len(synced), pak_guild.guild_id)
+
+            if not self.config.test_mode and verified_per_guild:
+                verified_names = set.intersection(*verified_per_guild) & PAK_GLOBAL_RECONCILE_NAMES
+                if verified_names:
+                    await self._reconcile_stale_global_pak_commands(verified_names)
+                else:
+                    LOGGER.info(
+                        "Global slash command reconciliation skipped: no verified per-guild PAK commands."
+                    )
 
         if self.pi_store is not None:
             await self.pi_store.connect()

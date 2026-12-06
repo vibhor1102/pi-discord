@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+import discord
 
 from pi.host.app import HostManager
 from pi.host.config import (
@@ -873,6 +874,176 @@ class UnifiedBotTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(RuntimeError):
                 PiBridgeConfig.from_env(load_dotenv=False)
+
+    async def test_global_pak_slash_command_reconciliation(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        def make_cmd(
+            name: str,
+            *,
+            cmd_type: discord.AppCommandType = discord.AppCommandType.chat_input,
+            guild_id: int | None = None,
+            delete_exc: Exception | None = None,
+        ) -> SimpleNamespace:
+            delete_mock = AsyncMock(side_effect=delete_exc) if delete_exc else AsyncMock()
+            return SimpleNamespace(
+                id=abs(hash((name, cmd_type, guild_id))) % 100000,
+                name=name,
+                type=cmd_type,
+                guild_id=guild_id,
+                delete=delete_mock,
+            )
+
+        def make_cfg(*, test_mode: bool = False) -> UnifiedConfig:
+            return UnifiedConfig(
+                discord_token="tok",
+                host="127.0.0.1",
+                port=0,
+                pak_enabled=True,
+                pak_guilds=(
+                    PakGuildProfile(guild_id=1001, clan_tag="#CLAN1", clan_name="Clan One"),
+                    PakGuildProfile(guild_id=2002, clan_tag="#CLAN2", clan_name="Clan Two"),
+                ),
+                database_url="postgresql://user:pw@localhost:5432/db",
+                coc_email=None,
+                coc_password=None,
+                coc_tokens=("coc-tok",),
+                macrion_enabled=False,
+                macrion_targets=(),
+                pi_enabled=False,
+                test_mode=test_mode,
+            )
+
+        # 1. Production: deletes ONLY verified global slash average/roster/weights; preserves foreign, non-slash, guild-scoped
+        bot = UnifiedDiscordBot(make_cfg(test_mode=False))
+        assert bot.db is not None
+        bot.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot.tree.clear_commands = MagicMock()  # type: ignore[method-assign]
+        synced_guild_cmds = [make_cmd("weights"), make_cmd("average"), make_cmd("roster")]
+        bot.tree.sync = AsyncMock(return_value=synced_guild_cmds)  # type: ignore[method-assign]
+
+        g_avg = make_cmd("average")
+        g_roster = make_cmd("roster")
+        g_weights = make_cmd("weights")
+        g_foreign = make_cmd("ask_pi")
+        g_user_ctx = make_cmd("average", cmd_type=discord.AppCommandType.user)
+        g_guild_scoped = make_cmd("roster", guild_id=1001)
+        bot.tree.fetch_commands = AsyncMock(  # type: ignore[method-assign]
+            return_value=[g_avg, g_roster, g_weights, g_foreign, g_user_ctx, g_guild_scoped]
+        )
+
+        with self.assertLogs("pi.unified_bot", level="INFO") as logs:
+            await bot.setup_hook()
+
+        self.assertEqual(bot.tree.sync.await_count, 2)
+        bot.tree.clear_commands.assert_not_called()
+        bot.tree.fetch_commands.assert_awaited_once_with()
+        g_avg.delete.assert_awaited_once()
+        g_roster.delete.assert_awaited_once()
+        g_weights.delete.assert_awaited_once()
+        g_foreign.delete.assert_not_called()
+        g_user_ctx.delete.assert_not_called()
+        g_guild_scoped.delete.assert_not_called()
+        joined = "\n".join(logs.output)
+        self.assertIn("Synced 3 slash commands to PAK guild 1001.", joined)
+        self.assertIn("Synced 3 slash commands to PAK guild 2002.", joined)
+        self.assertIn("matched=3 deleted=3 remaining=0", joined)
+        await bot.close()
+
+        # 2. Production with no stale global matches logs clearly
+        bot_clean = UnifiedDiscordBot(make_cfg(test_mode=False))
+        assert bot_clean.db is not None
+        bot_clean.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot_clean.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot_clean.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot_clean.tree.sync = AsyncMock(return_value=synced_guild_cmds)  # type: ignore[method-assign]
+        g_only_foreign = make_cmd("ask_pi")
+        bot_clean.tree.fetch_commands = AsyncMock(return_value=[g_only_foreign])  # type: ignore[method-assign]
+        with self.assertLogs("pi.unified_bot", level="INFO") as clean_logs:
+            await bot_clean.setup_hook()
+        g_only_foreign.delete.assert_not_called()
+        self.assertIn("no matches", "\n".join(clean_logs.output))
+        await bot_clean.close()
+
+        # 3. Test mode: never fetches or deletes global commands
+        bot_test = UnifiedDiscordBot(make_cfg(test_mode=True))
+        assert bot_test.db is not None
+        bot_test.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot_test.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot_test.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot_test.tree.sync = AsyncMock(return_value=synced_guild_cmds)  # type: ignore[method-assign]
+        bot_test.tree.fetch_commands = AsyncMock()  # type: ignore[method-assign]
+        await bot_test.setup_hook()
+        bot_test.tree.fetch_commands.assert_not_called()
+        await bot_test.close()
+
+        # 4. Guild sync failure: never fetches or deletes global commands before all guilds succeed
+        bot_fail = UnifiedDiscordBot(make_cfg(test_mode=False))
+        assert bot_fail.db is not None
+        bot_fail.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot_fail.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot_fail.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot_fail.tree.sync = AsyncMock(  # type: ignore[method-assign]
+            side_effect=[synced_guild_cmds, discord.HTTPException(MagicMock(status=500), "boom")]
+        )
+        bot_fail.tree.fetch_commands = AsyncMock()  # type: ignore[method-assign]
+        with self.assertRaises(discord.HTTPException):
+            await bot_fail.setup_hook()
+        bot_fail.tree.fetch_commands.assert_not_called()
+        await bot_fail.close()
+
+        # 5. Partial guild registration: only deletes commands verified in ALL configured PAK guilds
+        bot_partial = UnifiedDiscordBot(make_cfg(test_mode=False))
+        assert bot_partial.db is not None
+        bot_partial.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot_partial.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot_partial.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot_partial.tree.sync = AsyncMock(  # type: ignore[method-assign]
+            side_effect=[synced_guild_cmds, [make_cmd("weights"), make_cmd("average")]]
+        )
+        p_avg = make_cmd("average")
+        p_roster = make_cmd("roster")
+        p_weights = make_cmd("weights")
+        bot_partial.tree.fetch_commands = AsyncMock(return_value=[p_avg, p_roster, p_weights])  # type: ignore[method-assign]
+        await bot_partial.setup_hook()
+        p_avg.delete.assert_awaited_once()
+        p_weights.delete.assert_awaited_once()
+        p_roster.delete.assert_not_called()
+        await bot_partial.close()
+
+        # 6. Discord API failure on fetch_commands or individual delete does not take bot down
+        bot_api_err = UnifiedDiscordBot(make_cfg(test_mode=False))
+        assert bot_api_err.db is not None
+        bot_api_err.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot_api_err.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot_api_err.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot_api_err.tree.sync = AsyncMock(return_value=synced_guild_cmds)  # type: ignore[method-assign]
+        bot_api_err.tree.fetch_commands = AsyncMock(  # type: ignore[method-assign]
+            side_effect=discord.HTTPException(MagicMock(status=503), "fetch failed")
+        )
+        with self.assertLogs("pi.unified_bot", level="WARNING") as fetch_err_logs:
+            await bot_api_err.setup_hook()
+        self.assertIn("failed to fetch global commands", "\n".join(fetch_err_logs.output))
+        await bot_api_err.close()
+
+        # Individual delete failure leaves remaining=1 and still deletes others
+        bot_del_err = UnifiedDiscordBot(make_cfg(test_mode=False))
+        assert bot_del_err.db is not None
+        bot_del_err.db.connect = AsyncMock()  # type: ignore[method-assign]
+        bot_del_err.db.close = AsyncMock()  # type: ignore[method-assign]
+        bot_del_err.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+        bot_del_err.tree.sync = AsyncMock(return_value=synced_guild_cmds)  # type: ignore[method-assign]
+        d_avg = make_cmd("average", delete_exc=discord.HTTPException(MagicMock(status=500), "del failed"))
+        d_roster = make_cmd("roster")
+        bot_del_err.tree.fetch_commands = AsyncMock(return_value=[d_avg, d_roster])  # type: ignore[method-assign]
+        with self.assertLogs("pi.unified_bot", level="INFO") as del_err_logs:
+            await bot_del_err.setup_hook()
+        d_roster.delete.assert_awaited_once()
+        self.assertIn("matched=2 deleted=1 remaining=1", "\n".join(del_err_logs.output))
+        await bot_del_err.close()
 
 
 if __name__ == "__main__":
