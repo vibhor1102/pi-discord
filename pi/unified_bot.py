@@ -544,8 +544,8 @@ def create_unified_web_app(bot: UnifiedDiscordBot) -> web.Application:
 
     if bot.pi_mcp_server is not None:
         app.router.add_get("/pi-health", bot.pi_mcp_server.handle_health)
+        app.router.add_get("/mcp", bot.pi_mcp_server.handle_mcp_get)
         app.router.add_post("/mcp", bot.pi_mcp_server.handle_mcp_post)
-        app.router.add_delete("/mcp", bot.pi_mcp_server.handle_mcp_delete)
 
     return app
 

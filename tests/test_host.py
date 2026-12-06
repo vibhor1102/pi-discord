@@ -28,6 +28,7 @@ from pi.unified_bot import (
     UnifiedConfig,
     UnifiedConfigError,
     UnifiedDiscordBot,
+    create_unified_web_app,
     resolve_unified_discord_token,
 )
 
@@ -241,7 +242,7 @@ class HostSupervisorIsolationTests(unittest.IsolatedAsyncioTestCase):
         pak_spec = BotSpec(
             name="pak",
             module="bot",
-            working_dir=REPO_ROOT / "bots" / "pak",
+            working_dir=REPO_ROOT,
             internal_port=18101,
             enabled=True,
             env_builder=build_pak_env,
@@ -249,7 +250,7 @@ class HostSupervisorIsolationTests(unittest.IsolatedAsyncioTestCase):
         pi_spec = BotSpec(
             name="pi",
             module="pi_bridge",
-            working_dir=REPO_ROOT / "bots" / "pi",
+            working_dir=REPO_ROOT,
             internal_port=18103,
             enabled=True,
             env_builder=build_pi_env,
@@ -627,6 +628,33 @@ class UnifiedBotTests(unittest.IsolatedAsyncioTestCase):
             fake_msg = SimpleNamespace(id=55)
             await bot.on_message(fake_msg)  # type: ignore[arg-type]
             bot.pi_controller.handle_on_message.assert_awaited_once_with(fake_msg)
+
+            # create_unified_web_app with bridge enabled: GET/POST /mcp auth + /pi-health + /health
+            assert bot.pi_store is not None
+            await bot.pi_store.connect()
+            u_app = create_unified_web_app(bot)
+            u_client = TestClient(TestServer(u_app))
+            await u_client.start_server()
+            try:
+                self.assertEqual((await u_client.get("/health")).status, 200)
+                self.assertEqual((await u_client.get("/pi-health")).status, 200)
+                unauth_get = await u_client.get("/mcp")
+                self.assertEqual(unauth_get.status, 401)
+                self.assertIn("Bearer", unauth_get.headers.get("WWW-Authenticate", ""))
+                auth_get = await u_client.get("/mcp", headers={"Authorization": "Bearer auth"})
+                self.assertEqual(auth_get.status, 200)
+                self.assertTrue((await auth_get.json())["eventsSupported"])
+                unauth_post = await u_client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                self.assertEqual(unauth_post.status, 401)
+                auth_post = await u_client.post(
+                    "/mcp",
+                    headers={"Authorization": "Bearer auth"},
+                    json={"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}},
+                )
+                self.assertEqual(auth_post.status, 200)
+                self.assertIn("result", await auth_post.json())
+            finally:
+                await u_client.close()
 
             await bot.close()
 
