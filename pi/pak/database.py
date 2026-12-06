@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -11,7 +12,8 @@ from .coc_service import LiveClanMember
 from .fwastats import normalize_tag
 
 LOGGER = logging.getLogger(__name__)
-MIGRATION_PATH = Path(__file__).resolve().parent / "migrations" / "001_roster_watcher.sql"
+MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+MIGRATION_PATH = MIGRATIONS_DIR / "001_roster_watcher.sql"
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +54,25 @@ class AllowlistEntry:
     added_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MigrationConflict:
+    clan_tag: str
+    guild_ids: tuple[int, ...]
+    tables: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationReport:
+    migrated_clans: tuple[str, ...] = ()
+    already_authoritative: tuple[str, ...] = ()
+    conflicts: tuple[MigrationConflict, ...] = ()
+
+    @property
+    def has_conflicts(self) -> bool:
+        return bool(self.conflicts)
+
+
 class Database:
     """PostgreSQL connection pool and roster-watcher persistence."""
 
@@ -74,31 +95,77 @@ class Database:
     async def apply_migrations(self) -> None:
         if self._pool is None:
             return
-        sql = MIGRATION_PATH.read_text(encoding="utf-8")
+        migration_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
         async with self._pool.acquire() as conn:
-            await conn.execute(sql)
+            for path in migration_files:
+                await conn.execute(path.read_text(encoding="utf-8"))
 
     async def close(self) -> None:
         if self._pool is not None:
             await self._pool.close()
             self._pool = None
 
-    async def get_watcher_config(self, guild_id: int) -> RosterWatcherConfig | None:
+    async def get_watcher_config(
+        self,
+        guild_id: int,
+        clan_tag: str | None = None,
+    ) -> RosterWatcherConfig | None:
         if self._pool is None:
             return None
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                SELECT guild_id, clan_tag, clan_name, alert_channel_id, enabled,
-                       setup_completed, seeded_at, last_polled_at, updated_by
-                FROM roster_watcher_config
-                WHERE guild_id = $1
-                """,
-                guild_id,
-            )
+            if clan_tag is not None:
+                norm_clan = normalize_tag(clan_tag)
+                row = await conn.fetchrow(
+                    """
+                    SELECT guild_id, clan_tag, clan_name, alert_channel_id, enabled,
+                           setup_completed, seeded_at, last_polled_at, updated_by
+                    FROM roster_watcher_config
+                    WHERE guild_id = $1 AND clan_tag = $2
+                    """,
+                    guild_id,
+                    norm_clan,
+                )
+            else:
+                row = await conn.fetchrow(
+                    """
+                    SELECT guild_id, clan_tag, clan_name, alert_channel_id, enabled,
+                           setup_completed, seeded_at, last_polled_at, updated_by
+                    FROM roster_watcher_config
+                    WHERE guild_id = $1
+                    ORDER BY updated_at DESC, clan_tag ASC
+                    LIMIT 1
+                    """,
+                    guild_id,
+                )
         if row is None:
             return None
         return _row_to_config(row)
+
+    async def list_watcher_configs(self, guild_id: int | None = None) -> list[RosterWatcherConfig]:
+        if self._pool is None:
+            return []
+        async with self._pool.acquire() as conn:
+            if guild_id is None:
+                rows = await conn.fetch(
+                    """
+                    SELECT guild_id, clan_tag, clan_name, alert_channel_id, enabled,
+                           setup_completed, seeded_at, last_polled_at, updated_by
+                    FROM roster_watcher_config
+                    ORDER BY guild_id, clan_tag
+                    """
+                )
+            else:
+                rows = await conn.fetch(
+                    """
+                    SELECT guild_id, clan_tag, clan_name, alert_channel_id, enabled,
+                           setup_completed, seeded_at, last_polled_at, updated_by
+                    FROM roster_watcher_config
+                    WHERE guild_id = $1
+                    ORDER BY clan_tag
+                    """,
+                    guild_id,
+                )
+        return [_row_to_config(row) for row in rows]
 
     async def list_enabled_configs(self) -> list[RosterWatcherConfig]:
         if self._pool is None:
@@ -112,7 +179,7 @@ class Database:
                 WHERE enabled = TRUE
                   AND clan_tag IS NOT NULL
                   AND alert_channel_id IS NOT NULL
-                ORDER BY guild_id
+                ORDER BY guild_id, clan_tag
                 """
             )
         return [_row_to_config(row) for row in rows]
@@ -131,8 +198,12 @@ class Database:
         if self._pool is None:
             raise RuntimeError("Database is not connected.")
 
-        existing = await self.get_watcher_config(guild_id)
-        norm_tag = normalize_tag(clan_tag) if clan_tag else (existing.clan_tag if existing else None)
+        norm_tag_arg = normalize_tag(clan_tag) if clan_tag else None
+        existing = await self.get_watcher_config(guild_id, norm_tag_arg)
+        norm_tag = norm_tag_arg or (existing.clan_tag if existing else None)
+        if not norm_tag:
+            raise ValueError("clan_tag is required when creating a watcher config.")
+
         final_name = clan_name if clan_name is not None else (existing.clan_name if existing else None)
         final_channel = (
             alert_channel_id
@@ -161,8 +232,7 @@ class Database:
                     setup_completed, seeded_at, updated_by, updated_at
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
-                ON CONFLICT (guild_id) DO UPDATE SET
-                    clan_tag = EXCLUDED.clan_tag,
+                ON CONFLICT (guild_id, clan_tag) DO UPDATE SET
                     clan_name = EXCLUDED.clan_name,
                     alert_channel_id = EXCLUDED.alert_channel_id,
                     enabled = EXCLUDED.enabled,
@@ -184,6 +254,105 @@ class Database:
             )
         assert row is not None
         return _row_to_config(row)
+
+    async def migrate_legacy_roster_data(
+        self,
+        management_guild_id: int,
+        managed_clan_tags: Sequence[str] = (),
+    ) -> MigrationReport:
+        """Idempotently move unambiguous legacy guild-scoped clan data to management_guild_id.
+
+        If competing data exists across multiple guilds for the same clan_tag, report the
+        conflict and leave all rows for that clan_tag untouched (never union or discard).
+        """
+        if self._pool is None:
+            return MigrationReport()
+
+        discovered_tags: set[str] = {normalize_tag(t) for t in managed_clan_tags if t.strip()}
+        async with self._pool.acquire() as conn:
+            for table in (
+                "roster_watcher_config",
+                "roster_watcher_members",
+                "roster_watcher_allowlist",
+            ):
+                rows = await conn.fetch(
+                    f"SELECT DISTINCT clan_tag FROM {table} WHERE clan_tag IS NOT NULL AND btrim(clan_tag) <> ''"
+                )
+                for row in rows:
+                    discovered_tags.add(normalize_tag(row["clan_tag"]))
+
+            migrated: list[str] = []
+            already_ok: list[str] = []
+            conflicts: list[MigrationConflict] = []
+
+            for clan_tag in sorted(discovered_tags):
+                guild_ids: set[int] = set()
+                tables_present: list[str] = []
+                for table in (
+                    "roster_watcher_config",
+                    "roster_watcher_members",
+                    "roster_watcher_allowlist",
+                ):
+                    g_rows = await conn.fetch(
+                        f"SELECT DISTINCT guild_id FROM {table} WHERE clan_tag = $1",
+                        clan_tag,
+                    )
+                    if g_rows:
+                        tables_present.append(table)
+                        guild_ids.update(int(r["guild_id"]) for r in g_rows)
+
+                if not guild_ids:
+                    continue
+                if guild_ids == {management_guild_id}:
+                    already_ok.append(clan_tag)
+                    continue
+                if len(guild_ids) > 1:
+                    conflict = MigrationConflict(
+                        clan_tag=clan_tag,
+                        guild_ids=tuple(sorted(guild_ids)),
+                        tables=tuple(tables_present),
+                        reason=(
+                            f"Competing data for {clan_tag} across guilds "
+                            f"{sorted(guild_ids)} in {tables_present}; left untouched."
+                        ),
+                    )
+                    conflicts.append(conflict)
+                    LOGGER.error("Roster migration conflict: %s", conflict.reason)
+                    continue
+
+                legacy_guild_id = next(iter(guild_ids))
+                async with conn.transaction():
+                    await conn.execute(
+                        "UPDATE roster_watcher_config SET guild_id = $1 WHERE guild_id = $2 AND clan_tag = $3",
+                        management_guild_id,
+                        legacy_guild_id,
+                        clan_tag,
+                    )
+                    await conn.execute(
+                        "UPDATE roster_watcher_members SET guild_id = $1 WHERE guild_id = $2 AND clan_tag = $3",
+                        management_guild_id,
+                        legacy_guild_id,
+                        clan_tag,
+                    )
+                    await conn.execute(
+                        "UPDATE roster_watcher_allowlist SET guild_id = $1 WHERE guild_id = $2 AND clan_tag = $3",
+                        management_guild_id,
+                        legacy_guild_id,
+                        clan_tag,
+                    )
+                migrated.append(clan_tag)
+                LOGGER.info(
+                    "Migrated legacy roster data for clan %s from guild %s to authoritative guild %s.",
+                    clan_tag,
+                    legacy_guild_id,
+                    management_guild_id,
+                )
+
+        return MigrationReport(
+            migrated_clans=tuple(migrated),
+            already_authoritative=tuple(already_ok),
+            conflicts=tuple(conflicts),
+        )
 
     async def get_clan_roster(self, guild_id: int, clan_tag: str) -> list[WatchedMember]:
         if self._pool is None:

@@ -8,6 +8,36 @@ from pi.pak import settings as pak_settings
 
 
 @dataclass(frozen=True, slots=True)
+class PakClanProfile:
+    """One managed PAK Clash of Clans clan and its optional shared-guild category."""
+
+    clan_tag: str
+    clan_name: str
+    category_id: int | None = None
+
+
+PRODUCTION_PAK_MANAGEMENT_GUILD_ID = 873498658946027552
+PRODUCTION_PAK_CLANS: tuple[PakClanProfile, ...] = (
+    PakClanProfile(clan_tag="#9J2YLC98", clan_name="Pak", category_id=873504563561394226),
+    PakClanProfile(
+        clan_tag="#2LCUU9YYU",
+        clan_name="The Originals",
+        category_id=1207650267697381427,
+    ),
+    PakClanProfile(
+        clan_tag="#2QR0Q8QYL",
+        clan_name="The Order",
+        category_id=1203309544621608980,
+    ),
+)
+DEFAULT_TEST_PAK_CLANS: tuple[PakClanProfile, ...] = (
+    PakClanProfile(clan_tag="#9J2YLC98", clan_name="Pak", category_id=None),
+    PakClanProfile(clan_tag="#2LCUU9YYU", clan_name="The Originals", category_id=None),
+    PakClanProfile(clan_tag="#2QR0Q8QYL", clan_name="The Order", category_id=None),
+)
+
+
+@dataclass(frozen=True, slots=True)
 class PakGuildProfile:
     """Per-guild PAK/Clash of Clans configuration."""
 
@@ -40,6 +70,8 @@ class BotProfile:
 
     name: str
     pak_guilds: tuple[PakGuildProfile, ...] = ()
+    pak_management_guild_id: int | None = None
+    pak_clans: tuple[PakClanProfile, ...] = ()
     macrion_targets: tuple[MacrionTarget, ...] = ()
     pi: PiProfile = PiProfile()
     coc_key_name: str = pak_settings.DEFAULT_COC_KEY_NAME
@@ -53,6 +85,8 @@ PRODUCTION_PROFILE = BotProfile(
         PakGuildProfile(guild_id=873498658946027552),
         PakGuildProfile(guild_id=1575347712432279622),
     ),
+    pak_management_guild_id=PRODUCTION_PAK_MANAGEMENT_GUILD_ID,
+    pak_clans=PRODUCTION_PAK_CLANS,
     macrion_targets=(
         MacrionTarget(guild_id=1545719919642025984, log_channel_id=1572172971945238578),
         MacrionTarget(guild_id=1467409035824464038, log_channel_id=1578976060736016404),
@@ -68,6 +102,8 @@ PRODUCTION_PROFILE = BotProfile(
 TEST_PROFILE = BotProfile(
     name="test",
     pak_guilds=(),
+    pak_management_guild_id=None,
+    pak_clans=(),
     macrion_targets=(),
     pi=PiProfile(
         owner_user_ids=frozenset({1230848174218940416}),
@@ -85,26 +121,43 @@ def _parse_int(raw: str | None, name: str) -> int | None:
     return int(text)
 
 
-def _load_local_test_profile() -> tuple[tuple[PakGuildProfile, ...], tuple[MacrionTarget, ...]]:
+def _load_local_test_profile() -> tuple[
+    tuple[PakGuildProfile, ...],
+    int | None,
+    tuple[PakClanProfile, ...],
+    tuple[MacrionTarget, ...],
+]:
     """Load gitignored `pi/local_profile.py` only in non-Render local test mode."""
     if os.getenv("RENDER", "").strip().lower() == "true":
-        return (), ()
+        return (), None, (), ()
     try:
         from pi import local_profile  # type: ignore[import-not-found]
     except ImportError:
-        return (), ()
+        return (), None, (), ()
     pak_g = tuple(getattr(local_profile, "PAK_TEST_GUILDS", ()) or ())
+    pak_mgmt = getattr(local_profile, "PAK_TEST_MANAGEMENT_GUILD_ID", None)
+    if pak_mgmt is not None and (not isinstance(pak_mgmt, int) or pak_mgmt <= 0):
+        pak_mgmt = None
+    pak_c = tuple(getattr(local_profile, "PAK_TEST_CLANS", ()) or ())
     mac_t = tuple(getattr(local_profile, "MACRION_TEST_TARGETS", ()) or ())
-    return pak_g, mac_t
+    return pak_g, pak_mgmt, pak_c, mac_t
 
 
 def get_profile(*, test_mode: bool) -> BotProfile:
     if not test_mode:
         return PRODUCTION_PROFILE
-    local_pak, local_mac = _load_local_test_profile()
+    loaded = _load_local_test_profile()
+    if len(loaded) == 2:
+        local_pak, local_mac = loaded  # type: ignore[misc]
+        local_mgmt = None
+        local_clans: tuple[PakClanProfile, ...] = ()
+    else:
+        local_pak, local_mgmt, local_clans, local_mac = loaded
     return BotProfile(
         name=TEST_PROFILE.name,
         pak_guilds=local_pak or TEST_PROFILE.pak_guilds,
+        pak_management_guild_id=local_mgmt,
+        pak_clans=local_clans or TEST_PROFILE.pak_clans,
         macrion_targets=local_mac or TEST_PROFILE.macrion_targets,
         pi=TEST_PROFILE.pi,
         coc_key_name=TEST_PROFILE.coc_key_name,
@@ -157,6 +210,40 @@ def resolve_pak_guilds(
         if gid is not None:
             return (PakGuildProfile(guild_id=gid),)
     return ()
+
+
+def resolve_pak_management_guild_id(
+    profile: BotProfile,
+    env: Mapping[str, str],
+    *,
+    pak_guilds: tuple[PakGuildProfile, ...],
+    test_mode: bool,
+) -> int | None:
+    """Resolve the authoritative PAK management guild ID without production fallback in test mode."""
+    if test_mode:
+        explicit = _parse_int(env.get("PAK_TEST_MANAGEMENT_GUILD_ID"), "PAK_TEST_MANAGEMENT_GUILD_ID")
+        if explicit is not None:
+            return explicit
+        if profile.pak_management_guild_id is not None:
+            return profile.pak_management_guild_id
+        return pak_guilds[0].guild_id if pak_guilds else None
+
+    if profile.pak_management_guild_id is not None:
+        return profile.pak_management_guild_id
+    return pak_guilds[0].guild_id if pak_guilds else None
+
+
+def resolve_pak_clans(
+    profile: BotProfile,
+    *,
+    test_mode: bool,
+) -> tuple[PakClanProfile, ...]:
+    """Resolve managed PAK clans; test mode never falls back to production Discord category IDs."""
+    if profile.pak_clans:
+        return profile.pak_clans
+    if test_mode:
+        return DEFAULT_TEST_PAK_CLANS
+    return PRODUCTION_PAK_CLANS
 
 
 def resolve_macrion_targets(

@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 
 from ..config import DEFAULT_CLAN_NAME, DEFAULT_CLAN_TAG
-from . import resolve_guild_clan_config
+from . import ClanSelectView, PAK_CLAN_CHOICES, resolve_clan_target
 from ..fwastats import ClanSummary, FwaStatsError, MemberWeight, normalize_tag, weight_to_th_band
 from .weights import TARGET_WAR_SIZE, build_provisional_roster, fetch_projected_roster
 
@@ -201,39 +201,100 @@ def format_average_embed(
     return embed
 
 
+async def _build_average_response(
+    bot: "PakOriginalsBot",
+    *,
+    clan_tag: str,
+    clan_name: str,
+) -> tuple[discord.Embed | None, str | None]:
+    try:
+        clans, members = await asyncio.gather(
+            bot.fwastats.fetch_all_clans(),
+            bot.fwastats.fetch_clan_members(clan_tag),
+        )
+    except FwaStatsError as exc:
+        return None, f"Could not fetch FWA averages: {exc}"
+
+    _, _, _, departed = await fetch_projected_roster(bot.fwastats, clan_tag, members)
+    embed = format_average_embed(
+        clans,
+        members,
+        departed_members=departed,
+        clan_name=clan_name,
+        clan_tag=clan_tag,
+    )
+    return embed, None
+
+
 def build_average_command() -> app_commands.Command:
     @app_commands.command(
         name="average",
-        description=f"Compare FWA median weights against {DEFAULT_CLAN_NAME}",
+        description="Compare FWA median weights against a PAK clan",
     )
-    async def average_command(interaction: discord.Interaction) -> None:
+    @app_commands.choices(clan=PAK_CLAN_CHOICES)
+    @app_commands.describe(clan="Clan (defaults to channel category)")
+    async def average_command(
+        interaction: discord.Interaction,
+        clan: str | None = None,
+    ) -> None:
         bot: PakOriginalsBot = interaction.client  # type: ignore[assignment]
-        allowed, clan_tag, clan_name = resolve_guild_clan_config(bot, interaction.guild_id)
-        if not allowed:
+        res = resolve_clan_target(
+            bot,
+            interaction.guild_id,
+            channel=getattr(interaction, "channel", None),
+            explicit_clan=clan,
+        )
+        if not res.allowed or res.error_message:
             await interaction.response.send_message(
-                "This server is not configured for PAK.",
+                res.error_message or "This server is not configured for PAK.",
                 ephemeral=True,
             )
             return
-        await interaction.response.defer(thinking=True)
 
-        try:
-            clans, members = await asyncio.gather(
-                bot.fwastats.fetch_all_clans(),
-                bot.fwastats.fetch_clan_members(clan_tag),
+        if res.ambiguous:
+            async def _on_pick(pick_interaction: discord.Interaction, chosen) -> None:
+                await pick_interaction.response.defer()
+                embed, err = await _build_average_response(
+                    bot,
+                    clan_tag=chosen.clan_tag,
+                    clan_name=chosen.clan_name,
+                )
+                if err or embed is None:
+                    await pick_interaction.edit_original_response(
+                        content=err or "Could not fetch FWA averages.",
+                        embed=None,
+                        view=None,
+                    )
+                    return
+                await pick_interaction.edit_original_response(
+                    content=None,
+                    embed=embed,
+                    view=None,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
+            selector = ClanSelectView(
+                author_id=interaction.user.id,
+                clans=res.clans,
+                on_select=_on_pick,
             )
-        except FwaStatsError as exc:
-            await interaction.followup.send(f"Could not fetch FWA averages: {exc}", ephemeral=True)
+            await interaction.response.send_message(
+                "Which clan do you want to compare against FWA?",
+                view=selector,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
             return
 
-        _, _, _, departed = await fetch_projected_roster(bot.fwastats, clan_tag, members)
-        embed = format_average_embed(
-            clans,
-            members,
-            departed_members=departed,
-            clan_name=clan_name,
-            clan_tag=clan_tag,
+        assert res.clan_tag and res.clan_name
+        await interaction.response.defer(thinking=True)
+        embed, err = await _build_average_response(
+            bot,
+            clan_tag=res.clan_tag,
+            clan_name=res.clan_name,
         )
+        if err or embed is None:
+            await interaction.followup.send(err or "Could not fetch FWA averages.", ephemeral=True)
+            return
         await interaction.followup.send(
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),

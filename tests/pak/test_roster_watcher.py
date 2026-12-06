@@ -10,11 +10,13 @@ import discord
 from pi.pak.coc_service import CocFetchError, LiveClanMember, LiveClanSnapshot, LivePlayerInfo
 from pi.pak.commands.roster import (
     AlertChannelSelect,
-    ChangeClanModal,
+    ClanSettingsSelect,
+    ConfirmAddCurrentMembersView,
     EditorEntry,
     PlayerCandidate,
     RosterManageView,
     RosterSettingsView,
+    apply_add_current_members,
     apply_allowlist_save,
     autocomplete_add_player,
     autocomplete_remove_player,
@@ -47,8 +49,27 @@ class InMemoryRosterStore:
     async def list_enabled_configs(self) -> list[RosterWatcherConfig]:
         return [c for c in self.configs.values() if c.is_active]
 
-    async def get_watcher_config(self, guild_id: int) -> RosterWatcherConfig | None:
-        return self.configs.get(guild_id)
+    async def get_watcher_config(
+        self,
+        guild_id: int,
+        clan_tag: str | None = None,
+    ) -> RosterWatcherConfig | None:
+        if clan_tag is not None:
+            norm = normalize_tag(clan_tag)
+            cfg = self.configs.get((guild_id, norm))  # type: ignore[call-overload]
+            if cfg is not None:
+                return cfg
+            legacy = self.configs.get(guild_id)
+            if legacy is not None and legacy.clan_tag == norm:
+                return legacy
+            return None
+        cfg = self.configs.get(guild_id)
+        if cfg is not None:
+            return cfg
+        for key, value in self.configs.items():
+            if isinstance(key, tuple) and key[0] == guild_id:
+                return value
+        return None
 
     async def upsert_watcher_config(
         self,
@@ -61,8 +82,9 @@ class InMemoryRosterStore:
         setup_completed: bool | None = None,
         updated_by: int | None = None,
     ) -> RosterWatcherConfig:
-        existing = self.configs.get(guild_id)
-        norm_tag = normalize_tag(clan_tag) if clan_tag else (existing.clan_tag if existing else None)
+        norm_tag_arg = normalize_tag(clan_tag) if clan_tag else None
+        existing = await self.get_watcher_config(guild_id, norm_tag_arg)
+        norm_tag = norm_tag_arg or (existing.clan_tag if existing else None)
         final_name = clan_name if clan_name is not None else (existing.clan_name if existing else None)
         final_channel = (
             alert_channel_id
@@ -88,7 +110,10 @@ class InMemoryRosterStore:
             updated_by=updated_by,
             setup_completed=final_completed,
         )
-        self.configs[guild_id] = cfg
+        if norm_tag:
+            self.configs[(guild_id, norm_tag)] = cfg  # type: ignore[index]
+        else:
+            self.configs[guild_id] = cfg
         return cfg
 
     async def get_clan_roster(self, guild_id: int, clan_tag: str) -> list[WatchedMember]:
@@ -177,18 +202,23 @@ class InMemoryRosterStore:
             tag = normalize_tag(m.tag)
             if tag in allow:
                 allow[tag] = AllowlistEntry(player_tag=tag, player_name=m.name)
-        cfg = self.configs[guild_id]
-        self.configs[guild_id] = RosterWatcherConfig(
-            guild_id=cfg.guild_id,
-            clan_tag=norm_clan,
-            clan_name=clan_name,
-            alert_channel_id=cfg.alert_channel_id,
-            enabled=cfg.enabled,
-            seeded_at=cfg.seeded_at or now,
-            last_polled_at=now,
-            updated_by=cfg.updated_by,
-            setup_completed=cfg.setup_completed,
-        )
+        cfg = await self.get_watcher_config(guild_id, norm_clan)
+        if cfg is not None:
+            updated = RosterWatcherConfig(
+                guild_id=cfg.guild_id,
+                clan_tag=norm_clan,
+                clan_name=clan_name,
+                alert_channel_id=cfg.alert_channel_id,
+                enabled=cfg.enabled,
+                seeded_at=cfg.seeded_at or now,
+                last_polled_at=now,
+                updated_by=cfg.updated_by,
+                setup_completed=cfg.setup_completed,
+            )
+            if (guild_id, norm_clan) in self.configs:
+                self.configs[(guild_id, norm_clan)] = updated  # type: ignore[index]
+            else:
+                self.configs[guild_id] = updated
 
 
 class FakeCocFetcher:
@@ -308,7 +338,7 @@ class RosterPermissionAndHelperTests(unittest.TestCase):
         roster_cmd = bot.tree.get_command("roster")
         self.assertIsInstance(roster_cmd, discord.app_commands.Command)
         params = {p.name: p for p in roster_cmd.parameters}  # type: ignore[union-attr]
-        self.assertEqual(set(params.keys()), {"settings", "add", "remove"})
+        self.assertEqual(set(params.keys()), {"clan", "settings", "add", "remove"})
         self.assertTrue(all(not p.required for p in params.values()))
         self.assertIsNotNone(params["add"].autocomplete)
         self.assertIsNotNone(params["remove"].autocomplete)
@@ -577,7 +607,7 @@ class RosterWatcherBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(channel_id, 999)
         self.assertEqual(
             msg,
-            "OutsiderTwo (#OUT2) joined the clan.\nOutsiderOne (#OUT1) left the clan.",
+            "**The Originals** (`#2LCUU9YYU`)\nOutsiderTwo (#OUT2) joined the clan.\nOutsiderOne (#OUT1) left the clan.",
         )
 
     async def test_alert_sender_disables_mentions_and_fallback_unknown_name(self) -> None:
@@ -700,27 +730,23 @@ class RosterVisibilityAndCommandTests(unittest.IsolatedAsyncioTestCase):
         settings_view: RosterSettingsView = settings_inter.followup.send.call_args.kwargs["view"]
         self.assertEqual(
             [c.label for c in settings_view.children if isinstance(c, discord.ui.Button)],
-            ["Change clan"],
+            [],
         )
 
-        # Select alert channel -> updates config & posts public confirmation
+        # Select clan via ClanSettingsSelect, then alert channel -> shows Choose players & Add current members
+        clan_select = next(c for c in settings_view.children if isinstance(c, ClanSettingsSelect))
+        clan_select._values = ["#2LCUU9YYU"]
+        await clan_select.callback(make_interaction(officer))
+
         ch_select = next(c for c in settings_view.children if isinstance(c, AlertChannelSelect))
         ch_select._values = [SimpleNamespace(id=999)]
         ch_inter = make_interaction(officer)
         await ch_select.callback(ch_inter)
         self.assertFalse(ch_inter.followup.send.call_args.kwargs["ephemeral"])
-        self.assertEqual((await store.get_watcher_config(100)).alert_channel_id, 999)  # type: ignore[union-attr]
-
-        # Change clan modal -> verifies CoC clan, shows "Choose players" button (not Turn alerts on yet)
-        coc.responses.append(snap)
-        modal = ChangeClanModal(settings_view)
-        modal.clan_input._value = "#2LCUU9YYU"
-        modal_inter = make_interaction(officer)
-        await modal.on_submit(modal_inter)
-        self.assertFalse(modal_inter.followup.send.call_args.kwargs["ephemeral"])
+        self.assertEqual((await store.get_watcher_config(100, "#2LCUU9YYU")).alert_channel_id, 999)  # type: ignore[union-attr]
         self.assertEqual(
             [c.label for c in settings_view.children if isinstance(c, discord.ui.Button)],
-            ["Change clan", "Choose players"],
+            ["Choose players", "Add current members"],
         )
 
         # Choose players -> opens RosterManageView with nothing pre-selected, Save activates alerts
@@ -734,27 +760,27 @@ class RosterVisibilityAndCommandTests(unittest.IsolatedAsyncioTestCase):
         await picker._on_save(save_inter)
         self.assertIsNone(save_inter.response.edit_message.call_args.kwargs["view"])
         self.assertFalse(save_inter.followup.send.call_args.kwargs["ephemeral"])
-        self.assertTrue((await store.get_watcher_config(100)).enabled)  # type: ignore[union-attr]
+        self.assertTrue((await store.get_watcher_config(100, "#2LCUU9YYU")).enabled)  # type: ignore[union-attr]
 
-        # Re-opening /roster settings:True now shows "Turn alerts off" (not "Choose players")
+        # Re-opening /roster settings:True now shows "Turn alerts off" (no recurring bulk button)
         settings_inter2 = make_interaction(officer)
         await roster_cmd.callback(settings_inter2, settings=True)
         settings_view2: RosterSettingsView = settings_inter2.followup.send.call_args.kwargs["view"]
         self.assertEqual(
             [c.label for c in settings_view2.children if isinstance(c, discord.ui.Button)],
-            ["Change clan", "Turn alerts off"],
+            ["Turn alerts off"],
         )
         toggle_inter = make_interaction(officer)
         await settings_view2._on_toggle_alerts(toggle_inter)
-        self.assertFalse((await store.get_watcher_config(100)).enabled)  # type: ignore[union-attr]
+        self.assertFalse((await store.get_watcher_config(100, "#2LCUU9YYU")).enabled)  # type: ignore[union-attr]
 
-        # 5. Ordinary member runs /roster (and settings=False) -> public report with "Not on the roster"
+        # 5. Ordinary member runs /roster (and settings=False) -> public report labeled with clan
         coc.responses.append(snap)
         pub_inter = make_interaction(regular)
         await roster_cmd.callback(pub_inter, settings=False)
         pub_inter.response.defer.assert_awaited_once_with(thinking=True, ephemeral=False)
         report_embed = pub_inter.followup.send.call_args.kwargs["embed"]
-        self.assertEqual(report_embed.title, "Roster")
+        self.assertEqual(report_embed.title, "The Originals (#2LCUU9YYU) · Roster")
         self.assertEqual([f.name for f in report_embed.fields], ["Not on the roster"])
 
         # 6. /roster add & /roster remove confirmations are public

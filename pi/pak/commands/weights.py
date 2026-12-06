@@ -10,7 +10,12 @@ import discord
 from discord import app_commands
 
 from ..config import DEFAULT_CLAN_NAME, DEFAULT_CLAN_TAG
-from . import resolve_guild_clan_config
+from . import (
+    ClanSelectView,
+    PAK_CLAN_CHOICES,
+    resolve_clan_target,
+    resolve_guild_clan_config,
+)
 from ..fwastats import FwaStatsClient, FwaStatsError, MemberWeight, normalize_tag, weight_to_th_band
 
 if TYPE_CHECKING:
@@ -292,72 +297,134 @@ class WeightsPaginatorView(discord.ui.View):
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
 
-def build_weights_command() -> app_commands.Command:
-    @app_commands.command(
-        name="weights",
-        description=f"Show war weights for {DEFAULT_CLAN_NAME} ({DEFAULT_CLAN_TAG})",
+async def _build_weights_response(
+    bot: "PakOriginalsBot",
+    *,
+    author_id: int,
+    clan_tag: str,
+    clan_name: str,
+) -> tuple[discord.Embed | None, WeightsPaginatorView | None, str | None]:
+    try:
+        members = await bot.fwastats.fetch_clan_members(clan_tag)
+    except FwaStatsError as exc:
+        return None, None, f"Could not fetch war weights: {exc}"
+
+    if not members:
+        return None, None, f"No members returned by fwastats.com for {clan_name} (`{clan_tag}`)."
+
+    entries, current_count, provisional_count, _ = await fetch_projected_roster(
+        bot.fwastats, clan_tag, members
     )
-    async def weights_command(interaction: discord.Interaction) -> None:
-        bot: PakOriginalsBot = interaction.client  # type: ignore[assignment]
-        allowed, clan_tag, clan_name = resolve_guild_clan_config(bot, interaction.guild_id)
-        if not allowed:
-            await interaction.response.send_message(
-                "This server is not configured for PAK.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.defer(thinking=True)
+    projected_weight = sum(
+        e.member.weight for e in entries if e.member.weight is not None and e.member.weight > 0
+    )
+    current_weight = sum(
+        e.member.weight
+        for e in entries
+        if not e.provisional and e.member.weight is not None and e.member.weight > 0
+    )
 
-        try:
-            members = await bot.fwastats.fetch_clan_members(clan_tag)
-        except FwaStatsError as exc:
-            await interaction.followup.send(f"Could not fetch war weights: {exc}", ephemeral=True)
-            return
-
-        if not members:
-            await interaction.followup.send(
-                f"No members returned by fwastats.com for {clan_name} (`{clan_tag}`).",
-                ephemeral=True,
-            )
-            return
-
-        entries, current_count, provisional_count, _ = await fetch_projected_roster(
-            bot.fwastats, clan_tag, members
-        )
-        projected_weight = sum(
-            e.member.weight for e in entries if e.member.weight is not None and e.member.weight > 0
-        )
-        current_weight = sum(
-            e.member.weight
-            for e in entries
-            if not e.provisional and e.member.weight is not None and e.member.weight > 0
-        )
-
-        if len(entries) > WEIGHTS_PAGE_SIZE:
-            view = WeightsPaginatorView(
-                author_id=interaction.user.id,
-                entries=entries,
-                current_count=current_count,
-                provisional_count=provisional_count,
-                current_weight=current_weight,
-                projected_weight=projected_weight,
-                clan_name=clan_name,
-            )
-            await interaction.followup.send(
-                embed=view.build_embed(),
-                view=view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-            return
-
-        embed = format_weights_page_embed(
-            entries,
+    if len(entries) > WEIGHTS_PAGE_SIZE:
+        view = WeightsPaginatorView(
+            author_id=author_id,
+            entries=entries,
             current_count=current_count,
             provisional_count=provisional_count,
             current_weight=current_weight,
             projected_weight=projected_weight,
             clan_name=clan_name,
         )
+        return view.build_embed(), view, None
+
+    embed = format_weights_page_embed(
+        entries,
+        current_count=current_count,
+        provisional_count=provisional_count,
+        current_weight=current_weight,
+        projected_weight=projected_weight,
+        clan_name=clan_name,
+    )
+    return embed, None, None
+
+
+def build_weights_command() -> app_commands.Command:
+    @app_commands.command(
+        name="weights",
+        description="Show war weights for a PAK clan",
+    )
+    @app_commands.choices(clan=PAK_CLAN_CHOICES)
+    @app_commands.describe(clan="Clan (defaults to channel category)")
+    async def weights_command(
+        interaction: discord.Interaction,
+        clan: str | None = None,
+    ) -> None:
+        bot: PakOriginalsBot = interaction.client  # type: ignore[assignment]
+        res = resolve_clan_target(
+            bot,
+            interaction.guild_id,
+            channel=getattr(interaction, "channel", None),
+            explicit_clan=clan,
+        )
+        if not res.allowed or res.error_message:
+            await interaction.response.send_message(
+                res.error_message or "This server is not configured for PAK.",
+                ephemeral=True,
+            )
+            return
+
+        if res.ambiguous:
+            async def _on_pick(pick_interaction: discord.Interaction, chosen) -> None:
+                await pick_interaction.response.defer()
+                embed, view, err = await _build_weights_response(
+                    bot,
+                    author_id=pick_interaction.user.id,
+                    clan_tag=chosen.clan_tag,
+                    clan_name=chosen.clan_name,
+                )
+                if err or embed is None:
+                    await pick_interaction.edit_original_response(
+                        content=err or "Could not fetch war weights.",
+                        embed=None,
+                        view=None,
+                    )
+                    return
+                await pick_interaction.edit_original_response(
+                    content=None,
+                    embed=embed,
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+
+            selector = ClanSelectView(
+                author_id=interaction.user.id,
+                clans=res.clans,
+                on_select=_on_pick,
+            )
+            await interaction.response.send_message(
+                "Which clan's war weights do you want to view?",
+                view=selector,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        assert res.clan_tag and res.clan_name
+        await interaction.response.defer(thinking=True)
+        embed, view, err = await _build_weights_response(
+            bot,
+            author_id=interaction.user.id,
+            clan_tag=res.clan_tag,
+            clan_name=res.clan_name,
+        )
+        if err or embed is None:
+            await interaction.followup.send(err or "Could not fetch war weights.", ephemeral=True)
+            return
+        if view is not None:
+            await interaction.followup.send(
+                embed=embed,
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
         await interaction.followup.send(
             embed=embed,
             allowed_mentions=discord.AllowedMentions.none(),

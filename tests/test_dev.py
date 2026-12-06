@@ -280,6 +280,75 @@ class DevRunnerTests(unittest.TestCase):
         for proc in real_procs:
             self.assertIsNotNone(proc.poll())
 
+    def test_timeout_minutes_shuts_down_cleanly(self) -> None:
+        real_procs: list[subprocess.Popen[bytes]] = []
+
+        def tracked_popen(_cmd, **_kwargs):
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            real_procs.append(proc)
+            return proc
+
+        rc = run_dev(
+            argv=["--only", "pi", "--timeout-minutes", "0.005"],
+            env={
+                "PI_DISCORD_TOKEN": "tok",
+                "PI_MCP_AUTH_TOKEN": "auth",
+                "CONTROL_PLANE_API_KEY": "cp-key",
+            },
+            dotenv_path=Path("/nonexistent/.env"),
+            popen_fn=tracked_popen,
+            port_in_use_fn=lambda *_: False,
+            which_fn=lambda _: "/usr/local/bin/tunnel-client",
+            profile_selector=lambda _: "pi-test",
+            ready_waiter=lambda *_: None,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(real_procs), 2)
+        for proc in real_procs:
+            self.assertIsNotNone(proc.poll())
+
+    def test_replace_stops_previous_tracked_dev_instance(self) -> None:
+        from unittest.mock import patch
+        from pi.host.dev import _pid_file_for_port, stop_previous_dev_instance
+
+        pid_file = _pid_file_for_port(18999)
+        pid_file.write_text("424242", encoding="utf-8")
+        try:
+            alive_calls = [True, False]
+            with (
+                patch("pi.host.dev._is_dev_process", side_effect=lambda pid: alive_calls.pop(0) if pid == 424242 else False),
+                patch("pi.host.dev.os.kill") as mock_kill,
+            ):
+                stop_previous_dev_instance(18999, port_in_use_fn=lambda *_: False, timeout_seconds=1.0)
+            mock_kill.assert_called_once_with(424242, signal.SIGTERM)
+        finally:
+            pid_file.unlink(missing_ok=True)
+
+    def test_replace_stops_orphaned_host_and_tunnel_when_dev_dead(self) -> None:
+        import json
+        from unittest.mock import patch
+        from pi.host.dev import _pid_file_for_port, stop_previous_dev_instance
+
+        pid_file = _pid_file_for_port(18998)
+        pid_file.write_text(
+            json.dumps({"dev_pid": 424242, "host_pid": 424243, "tunnel_pid": 424244}),
+            encoding="utf-8",
+        )
+        try:
+            terminated: list[int] = []
+            with (
+                patch("pi.host.dev._is_dev_process", return_value=False),
+                patch("pi.host.dev._terminate_pid_group", side_effect=lambda pid, *_: terminated.append(pid)),
+                patch("pi.host.dev._find_orphaned_test_host_pids", return_value=[424245]),
+            ):
+                stop_previous_dev_instance(18998, port_in_use_fn=lambda *_: True, timeout_seconds=0.2)
+            self.assertEqual(terminated, [424244, 424243, 424245])
+        finally:
+            pid_file.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

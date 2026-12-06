@@ -84,9 +84,21 @@ def compute_roster_diff(
     )
 
 
-def format_roster_alert_lines(diff: RosterDiff) -> str:
+def format_roster_alert_lines(
+    diff: RosterDiff,
+    *,
+    clan_name: str | None = None,
+    clan_tag: str | None = None,
+) -> str:
     """Format plain-text Discord alert lines for non-allowlisted joins and leaves."""
     lines: list[str] = []
+    if clan_name and clan_tag:
+        lines.append(f"**{clan_name}** (`{clan_tag}`)")
+    elif clan_name:
+        lines.append(f"**{clan_name}**")
+    elif clan_tag:
+        lines.append(f"`{clan_tag}`")
+
     for member in diff.joined_outsiders:
         name = member.name.strip() or "Unknown"
         lines.append(f"{name} ({member.tag}) joined the clan.")
@@ -170,7 +182,11 @@ class RosterWatcherService:
         if not diff.has_outsider_changes:
             return "no_change"
 
-        message = format_roster_alert_lines(diff)
+        message = format_roster_alert_lines(
+            diff,
+            clan_name=snapshot.clan_name or config.clan_name,
+            clan_tag=snapshot.clan_tag,
+        )
         await self.send_alert(config.alert_channel_id, message)
         return "alerted"
 

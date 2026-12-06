@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping
 import urllib.error
@@ -60,12 +62,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
             const=False,
             help=f"Disable {bot_name} for this run.",
         )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        default=False,
+        help="Cleanly stop any previous ./dev instance on the same port before starting.",
+    )
+    parser.add_argument(
+        "--timeout-minutes",
+        type=float,
+        default=None,
+        metavar="MINUTES",
+        help="Automatically shut down cleanly after MINUTES (e.g. 30).",
+    )
     return parser
 
 
-def parse_cli_overrides(argv: list[str] | None = None) -> dict[str, str]:
+def parse_dev_args(argv: list[str] | None = None) -> tuple[dict[str, str], bool, float | None]:
     parser = build_arg_parser()
     ns = parser.parse_args(argv)
+
+    if ns.timeout_minutes is not None and ns.timeout_minutes <= 0:
+        parser.error("--timeout-minutes must be greater than 0.")
 
     explicit_flags: dict[str, bool] = {}
     for bot_name in BOT_FLAG_MAP:
@@ -99,6 +117,11 @@ def parse_cli_overrides(argv: list[str] | None = None) -> dict[str, str]:
         for bot_name, enabled in explicit_flags.items():
             overrides[BOT_FLAG_MAP[bot_name]] = "true" if enabled else "false"
 
+    return overrides, bool(ns.replace), ns.timeout_minutes
+
+
+def parse_cli_overrides(argv: list[str] | None = None) -> dict[str, str]:
+    overrides, _, _ = parse_dev_args(argv)
     return overrides
 
 
@@ -250,6 +273,223 @@ def terminate_process_group(proc: Any, *, timeout_seconds: float = 5.0) -> None:
             pass
 
 
+def _pid_file_for_port(port: int) -> Path:
+    return Path(tempfile.gettempdir()) / f"pi-discord-dev-{port}.pid"
+
+
+def _read_proc_cmdline(pid: int) -> str | None:
+    if pid <= 0 or pid == os.getpid():
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.is_file():
+        return ""
+    try:
+        return cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def _read_proc_environ(pid: int) -> dict[str, str]:
+    env_path = Path(f"/proc/{pid}/environ")
+    try:
+        raw = env_path.read_bytes()
+    except OSError:
+        return {}
+    result: dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if b"=" in entry:
+            k, v = entry.split(b"=", 1)
+            result[k.decode("utf-8", errors="ignore")] = v.decode("utf-8", errors="ignore")
+    return result
+
+
+def _is_dev_process(pid: int) -> bool:
+    cmdline = _read_proc_cmdline(pid)
+    if cmdline is None:
+        return False
+    if cmdline == "":
+        return True
+    return "pi.host.dev" in cmdline or "/dev" in cmdline
+
+
+def _is_test_host_process(pid: int, port: int) -> bool:
+    cmdline = _read_proc_cmdline(pid)
+    if cmdline is None:
+        return False
+    if cmdline == "":
+        return True
+    if "pi.host" not in cmdline or "pi.host.dev" in cmdline:
+        return False
+    proc_env = _read_proc_environ(pid)
+    if proc_env:
+        if proc_env.get("PI_TEST_MODE", "").lower() != "true":
+            return False
+        proc_port = proc_env.get("PORT", "3000")
+        if proc_port != str(port):
+            return False
+    return True
+
+
+def _is_tunnel_process(pid: int) -> bool:
+    cmdline = _read_proc_cmdline(pid)
+    if cmdline is None:
+        return False
+    if cmdline == "":
+        return True
+    return "tunnel-client" in cmdline
+
+
+def _read_pid_record(pid_file: Path) -> dict[str, int]:
+    if not pid_file.is_file():
+        return {}
+    try:
+        raw = pid_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {}
+    if not raw:
+        return {}
+    if raw.isdigit():
+        return {"dev_pid": int(raw)}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    record: dict[str, int] = {}
+    for key in ("dev_pid", "host_pid", "tunnel_pid"):
+        val = data.get(key)
+        if isinstance(val, int) and val > 0:
+            record[key] = val
+    return record
+
+
+def _write_pid_record(
+    pid_file: Path,
+    *,
+    dev_pid: int,
+    host_pid: int | None = None,
+    tunnel_pid: int | None = None,
+) -> bool:
+    payload: dict[str, int] = {"dev_pid": dev_pid}
+    if host_pid and host_pid > 0:
+        payload["host_pid"] = host_pid
+    if tunnel_pid and tunnel_pid > 0:
+        payload["tunnel_pid"] = tunnel_pid
+    try:
+        pid_file.write_text(json.dumps(payload), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _find_orphaned_test_host_pids(port: int) -> list[int]:
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    found: list[int] = []
+    repo_str = str(REPO_ROOT.resolve())
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if not _is_test_host_process(pid, port):
+            continue
+        try:
+            cwd = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if Path(cwd).resolve() == Path(repo_str):
+            found.append(pid)
+    return found
+
+
+def _terminate_pid_group(pid: int, check_fn: Callable[[int], bool], timeout_seconds: float) -> None:
+    if not check_fn(pid):
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = None
+    try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+
+    deadline = time.monotonic() + timeout_seconds
+    kill_deadline = time.monotonic() + min(6.0, timeout_seconds * 0.75)
+    sent_kill = False
+    while time.monotonic() < deadline:
+        if not check_fn(pid):
+            return
+        if not sent_kill and time.monotonic() >= kill_deadline:
+            try:
+                if pgid is not None and pgid > 0:
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            sent_kill = True
+        time.sleep(0.15)
+
+
+def stop_previous_dev_instance(
+    port: int,
+    *,
+    port_in_use_fn: Callable[[int, str], bool] = is_port_in_use,
+    timeout_seconds: float = 8.0,
+) -> None:
+    """Cleanly stop any previous ./dev instance (including orphaned host/tunnel children) for `port`."""
+    pid_file = _pid_file_for_port(port)
+    record = _read_pid_record(pid_file)
+    old_pid = record.get("dev_pid")
+
+    if old_pid is not None and _is_dev_process(old_pid):
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except OSError:
+            old_pid = None
+
+        if old_pid is not None:
+            deadline = time.monotonic() + timeout_seconds
+            kill_deadline = time.monotonic() + min(6.0, timeout_seconds * 0.75)
+            sent_kill = False
+            while time.monotonic() < deadline:
+                alive = _is_dev_process(old_pid)
+                if not alive and not port_in_use_fn(port, "127.0.0.1"):
+                    return
+                if alive and not sent_kill and time.monotonic() >= kill_deadline:
+                    try:
+                        os.kill(old_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    sent_kill = True
+                time.sleep(0.15)
+
+    tunnel_pid = record.get("tunnel_pid")
+    if tunnel_pid is not None:
+        _terminate_pid_group(tunnel_pid, _is_tunnel_process, timeout_seconds)
+
+    host_pid = record.get("host_pid")
+    if host_pid is not None:
+        _terminate_pid_group(host_pid, lambda p: _is_test_host_process(p, port), timeout_seconds)
+
+    if port_in_use_fn(port, "127.0.0.1"):
+        for orphan_pid in _find_orphaned_test_host_pids(port):
+            _terminate_pid_group(orphan_pid, lambda p: _is_test_host_process(p, port), timeout_seconds)
+        deadline = time.monotonic() + min(2.0, timeout_seconds)
+        while port_in_use_fn(port, "127.0.0.1") and time.monotonic() < deadline:
+            time.sleep(0.1)
+
+
 def run_dev(
     *,
     argv: list[str] | None = None,
@@ -262,12 +502,15 @@ def run_dev(
     profile_selector: Callable[[str], str] = select_tunnel_profile,
     ready_waiter: Callable[[str, Any], None] = wait_for_http_ready,
 ) -> int:
-    cli_overrides = parse_cli_overrides(argv)
+    cli_overrides, replace_existing, timeout_minutes = parse_dev_args(argv)
     merged_env = load_env_mapping(dotenv_path=dotenv_path, base_env=env)
     merged_env.update(cli_overrides)
     merged_env["PI_TEST_MODE"] = "true"
     host_cfg = HostConfig.from_env(merged_env, load_env_file=False)
     port = host_cfg.port
+
+    if replace_existing:
+        stop_previous_dev_instance(port, port_in_use_fn=port_in_use_fn)
 
     if port_in_use_fn(port, "127.0.0.1"):
         print(
@@ -339,6 +582,8 @@ def run_dev(
     host_proc: Any = None
     tunnel_proc: Any = None
     stop_requested = False
+    pid_file = _pid_file_for_port(port)
+    pid_written = False
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
         nonlocal stop_requested
@@ -350,12 +595,19 @@ def run_dev(
     signal.signal(signal.SIGTERM, _handle_signal)
 
     try:
+        pid_written = _write_pid_record(pid_file, dev_pid=os.getpid())
+
         host_proc = popen_fn(
             [python_exe, "-m", "pi.host"],
             cwd=str(REPO_ROOT),
             env=host_env,
             start_new_session=True,
         )
+        pid_written = _write_pid_record(
+            pid_file,
+            dev_pid=os.getpid(),
+            host_pid=getattr(host_proc, "pid", None),
+        ) or pid_written
 
         if pi_enabled:
             assert tunnel_client_bin is not None and profile_name is not None
@@ -374,8 +626,26 @@ def run_dev(
                 env=build_tunnel_client_env(merged_env),
                 start_new_session=True,
             )
+            pid_written = _write_pid_record(
+                pid_file,
+                dev_pid=os.getpid(),
+                host_pid=getattr(host_proc, "pid", None),
+                tunnel_pid=getattr(tunnel_proc, "pid", None),
+            ) or pid_written
+
+        deadline = (
+            time.monotonic() + (timeout_minutes * 60.0)
+            if timeout_minutes is not None
+            else None
+        )
 
         while not stop_requested:
+            if deadline is not None and time.monotonic() >= deadline:
+                print(
+                    f"Pi Test reached {timeout_minutes:g}-minute timeout; shutting down cleanly.",
+                    flush=True,
+                )
+                return 0
             host_rc = host_proc.poll()
             if host_rc is not None:
                 return int(host_rc)
@@ -395,6 +665,12 @@ def run_dev(
         signal.signal(signal.SIGTERM, old_sigterm)
         terminate_process_group(tunnel_proc)
         terminate_process_group(host_proc)
+        if pid_written:
+            try:
+                if _read_pid_record(pid_file).get("dev_pid") == os.getpid():
+                    pid_file.unlink()
+            except OSError:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:

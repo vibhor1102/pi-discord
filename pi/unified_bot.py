@@ -22,10 +22,13 @@ from pi.env import load_root_dotenv
 from pi.profiles import (
     BotProfile,
     MacrionTarget,
+    PakClanProfile,
     PakGuildProfile,
     get_profile,
     resolve_macrion_targets,
+    resolve_pak_clans,
     resolve_pak_guilds,
+    resolve_pak_management_guild_id,
 )
 from pi.pak import settings as pak_settings
 from pi.pak.coc_service import CocService
@@ -144,6 +147,8 @@ class UnifiedConfig:
     macrion_enabled: bool
     macrion_targets: tuple[MacrionTarget, ...]
     pi_enabled: bool
+    pak_management_guild_id: int | None = None
+    pak_clans: tuple[PakClanProfile, ...] = ()
     test_mode: bool = False
     coc_key_name: str = pak_settings.DEFAULT_COC_KEY_NAME
 
@@ -180,6 +185,10 @@ class UnifiedConfig:
         pak_enabled = _is_truthy(pak_flag, default=True)
         try:
             pak_guilds = resolve_pak_guilds(profile, source, test_mode=test_mode)
+            pak_management_guild_id = resolve_pak_management_guild_id(
+                profile, source, pak_guilds=pak_guilds, test_mode=test_mode
+            )
+            pak_clans = resolve_pak_clans(profile, test_mode=test_mode)
         except RuntimeError as exc:
             raise UnifiedConfigError(str(exc)) from exc
 
@@ -261,6 +270,8 @@ class UnifiedConfig:
             port=port,
             pak_enabled=pak_enabled,
             pak_guilds=pak_guilds,
+            pak_management_guild_id=pak_management_guild_id,
+            pak_clans=pak_clans,
             database_url=database_url,
             coc_email=coc_email,
             coc_password=coc_password,
@@ -274,14 +285,22 @@ class UnifiedConfig:
 
 
 class _ScopedRosterStore:
-    """Wrap PAK Database so roster_watcher only polls configured PAK guilds."""
+    """Wrap PAK Database so roster_watcher only polls the authoritative PAK management guild."""
 
-    def __init__(self, db: Database, allowed_guild_ids: frozenset[int]) -> None:
+    def __init__(
+        self,
+        db: Database,
+        allowed_guild_ids: frozenset[int],
+        management_guild_id: int | None = None,
+    ) -> None:
         self._db = db
         self._allowed_guild_ids = allowed_guild_ids
+        self._management_guild_id = management_guild_id
 
     async def list_enabled_configs(self) -> list[Any]:
         configs = await self._db.list_enabled_configs()
+        if self._management_guild_id is not None:
+            return [cfg for cfg in configs if cfg.guild_id == self._management_guild_id]
         return [cfg for cfg in configs if cfg.guild_id in self._allowed_guild_ids]
 
     def __getattr__(self, name: str) -> Any:
@@ -343,7 +362,11 @@ class UnifiedDiscordBot(commands.Bot):
             self.fwastats = FwaStatsClient()
             self.coc_service = CocService(self.pak_config)
             self.roster_watcher = RosterWatcherService(
-                store=_ScopedRosterStore(self.db, config.pak_guild_ids),
+                store=_ScopedRosterStore(
+                    self.db,
+                    config.pak_guild_ids,
+                    management_guild_id=config.pak_management_guild_id,
+                ),
                 coc_service=self.coc_service,
                 send_alert=self._send_roster_alert,
                 interval_seconds=watch_interval,
@@ -383,6 +406,14 @@ class UnifiedDiscordBot(commands.Bot):
 
     def get_pak_guild_profile(self, guild_id: int) -> PakGuildProfile | None:
         return self._pak_guilds_by_id.get(guild_id)
+
+    def get_pak_management_guild_id(self) -> int | None:
+        if self.config.pak_management_guild_id is not None:
+            return self.config.pak_management_guild_id
+        return self.config.pak_guilds[0].guild_id if self.config.pak_guilds else None
+
+    def get_pak_clans(self) -> tuple[PakClanProfile, ...]:
+        return self.config.pak_clans
 
     async def _send_roster_alert(self, channel_id: int, content: str) -> None:
         channel = self.get_channel(channel_id)
@@ -447,6 +478,15 @@ class UnifiedDiscordBot(commands.Bot):
             assert self.db is not None
             assert self.config.pak_guilds
             await self.db.connect()
+            mgmt_gid = self.get_pak_management_guild_id()
+            if mgmt_gid is not None and self.db.connected:
+                report = await self.db.migrate_legacy_roster_data(
+                    mgmt_gid,
+                    [c.clan_tag for c in self.config.pak_clans],
+                )
+                if report.has_conflicts:
+                    for conflict in report.conflicts:
+                        LOGGER.error("Roster migration conflict: %s", conflict.reason)
             self.tree.add_command(build_weights_command())
             self.tree.add_command(build_average_command())
             self.tree.add_command(build_roster_command())
