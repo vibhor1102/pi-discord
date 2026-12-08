@@ -2468,6 +2468,181 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
         react_other = await _call("discord_manage_reaction", {"channel_id": "222", "message_id": "6001", "emoji": "👍", "action": "remove"}, 320)
         self.assertTrue(react_other["result"]["isError"])
 
+    async def test_set_channel_permissions_self_view_channel_exception_and_guards(self) -> None:
+        self.bot.config = replace(
+            self.config,
+            writes_enabled=True,
+            allowed_guild_ids=frozenset({111}),
+            allowed_channel_ids=frozenset(),
+        )
+        self.mcp_server.config = self.bot.config
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 111
+        guild.owner_id = 1
+
+        bot_role = SimpleNamespace(id=300, position=50)
+        bot_role_obj = MagicMock(spec=discord.Role)
+        bot_role_obj.id = 300
+        bot_role_obj.position = 50
+
+        peer_role = SimpleNamespace(id=301, position=50)
+
+        me = MagicMock(spec=discord.Member)
+        me.id = 777
+        me.top_role = bot_role
+
+        peer_member = MagicMock(spec=discord.Member)
+        peer_member.id = 888
+        peer_member.top_role = peer_role
+
+        guild.me = me
+        guild.default_role = MagicMock(spec=discord.Role, id=111)
+        guild.get_member = MagicMock(side_effect=lambda uid: {777: me, 888: peer_member}.get(uid))
+        guild.get_role = MagicMock(side_effect=lambda rid: bot_role_obj if rid == 300 else None)
+
+        visible_ch = MagicMock(spec=discord.TextChannel)
+        visible_ch.id = 222
+        visible_ch.guild = guild
+        visible_ch.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, manage_roles=True)
+        )
+        visible_ch.overwrites_for = MagicMock(
+            side_effect=lambda _t: discord.PermissionOverwrite(send_messages=False, embed_links=True)
+        )
+        visible_ch.set_permissions = AsyncMock()
+
+        hidden_ch = MagicMock(spec=discord.TextChannel)
+        hidden_ch.id = 223
+        hidden_ch.guild = guild
+        hidden_ch.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=False, manage_roles=True)
+        )
+        hidden_ch.set_permissions = AsyncMock()
+
+        no_manage_ch = MagicMock(spec=discord.TextChannel)
+        no_manage_ch.id = 224
+        no_manage_ch.guild = guild
+        no_manage_ch.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, manage_roles=False)
+        )
+        no_manage_ch.set_permissions = AsyncMock()
+
+        visible_cat = MagicMock(spec=discord.CategoryChannel)
+        visible_cat.id = 225
+        visible_cat.guild = guild
+        visible_cat.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=True, manage_roles=True)
+        )
+        visible_cat.overwrites_for = MagicMock(
+            side_effect=lambda _t: discord.PermissionOverwrite(send_messages=False)
+        )
+        visible_cat.set_permissions = AsyncMock()
+
+        hidden_cat = MagicMock(spec=discord.CategoryChannel)
+        hidden_cat.id = 226
+        hidden_cat.guild = guild
+        hidden_cat.permissions_for = MagicMock(
+            return_value=discord.Permissions(view_channel=False, manage_roles=True)
+        )
+        hidden_cat.set_permissions = AsyncMock()
+
+        channels = {
+            222: visible_ch,
+            223: hidden_ch,
+            224: no_manage_ch,
+            225: visible_cat,
+            226: hidden_cat,
+        }
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.bot.get_channel = MagicMock(side_effect=lambda cid: channels.get(cid))
+
+        async def _call(arguments: dict[str, Any], req_id: int) -> dict[str, Any]:
+            resp = await self.client.post(
+                "/mcp",
+                headers=self._auth_headers(),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": "discord_set_channel_permissions", "arguments": arguments},
+                },
+            )
+            return await resp.json()
+
+        # 1. Self member + read_messages=True on already-visible channel succeeds and preserves unrelated bits
+        ok_read = await _call(
+            {
+                "channel_id": "222",
+                "target_type": "member",
+                "target_id": "777",
+                "clear": False,
+                "permissions": {"read_messages": True},
+            },
+            401,
+        )
+        self.assertFalse(ok_read["result"]["isError"])
+        visible_ch.set_permissions.assert_awaited_once()
+        _, kw = visible_ch.set_permissions.call_args
+        self.assertTrue(kw["overwrite"].view_channel)
+        self.assertFalse(kw["overwrite"].send_messages)
+        self.assertTrue(kw["overwrite"].embed_links)
+
+        # 2. Self member + view_channel=True alias on already-visible category succeeds and preserves unrelated bits
+        ok_cat = await _call(
+            {
+                "channel_id": "225",
+                "target_type": "member",
+                "target_id": "777",
+                "permissions": {"view_channel": True},
+            },
+            402,
+        )
+        self.assertFalse(ok_cat["result"]["isError"])
+        visible_cat.set_permissions.assert_awaited_once()
+        _, cat_kw = visible_cat.set_permissions.call_args
+        self.assertTrue(cat_kw["overwrite"].view_channel)
+        self.assertFalse(cat_kw["overwrite"].send_messages)
+
+        # 3. Rejections: invisible channel/category, missing manage_roles, clear=true, deny/none/other bits,
+        # other equal-rank member, equal-rank role
+        rejection_cases = [
+            ({"channel_id": "223", "target_type": "member", "target_id": "777", "permissions": {"read_messages": True}}, 403),
+            ({"channel_id": "226", "target_type": "member", "target_id": "777", "permissions": {"view_channel": True}}, 404),
+            ({"channel_id": "224", "target_type": "member", "target_id": "777", "permissions": {"read_messages": True}}, 405),
+            ({"channel_id": "222", "target_type": "member", "target_id": "777", "clear": True}, 406),
+            ({"channel_id": "222", "target_type": "member", "target_id": "777", "permissions": {"read_messages": False}}, 407),
+            ({"channel_id": "222", "target_type": "member", "target_id": "777", "permissions": {"view_channel": None}}, 408),
+            ({"channel_id": "222", "target_type": "member", "target_id": "777", "permissions": {"read_messages": True, "send_messages": True}}, 409),
+            ({"channel_id": "222", "target_type": "member", "target_id": "777", "permissions": {"send_messages": True}}, 410),
+            ({"channel_id": "222", "target_type": "member", "target_id": "777", "permissions": {"read_messages": True, "view_channel": True}}, 411),
+            ({"channel_id": "222", "target_type": "member", "target_id": "888", "permissions": {"read_messages": True}}, 412),
+            ({"channel_id": "222", "target_type": "role", "target_id": "300", "permissions": {"read_messages": True}}, 413),
+        ]
+        visible_ch.set_permissions.reset_mock()
+        for args, req_id in rejection_cases:
+            res = await _call(args, req_id)
+            self.assertTrue(res["result"]["isError"], f"Expected rejection for req_id={req_id} args={args}")
+        visible_ch.set_permissions.assert_not_awaited()
+        hidden_ch.set_permissions.assert_not_awaited()
+        no_manage_ch.set_permissions.assert_not_awaited()
+        hidden_cat.set_permissions.assert_not_awaited()
+
+        # 4. Discord remains the authority if Discord itself returns 403 Forbidden
+        visible_ch.set_permissions = AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403), "Missing Permissions")
+        )
+        discord_403 = await _call(
+            {
+                "channel_id": "222",
+                "target_type": "member",
+                "target_id": "777",
+                "permissions": {"read_messages": True},
+            },
+            414,
+        )
+        self.assertTrue(discord_403["result"]["isError"])
+
 
 if __name__ == "__main__":
     unittest.main()

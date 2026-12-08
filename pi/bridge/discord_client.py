@@ -1946,6 +1946,29 @@ class PiBridgeController:
             "ok": True,
         }
 
+    @staticmethod
+    def _is_allowed_self_view_channel_grant(
+        *,
+        target_type: str,
+        member: discord.Member,
+        me: discord.Member,
+        channel: Any,
+        perms: discord.Permissions,
+        clear: bool,
+        updates: dict[str, bool | None] | None,
+    ) -> bool:
+        """Allow self-target View Channel=true only on an already-visible channel/category."""
+        if target_type != "member" or member.id != me.id:
+            return False
+        if not isinstance(channel, (discord.TextChannel, discord.CategoryChannel)):
+            return False
+        if not getattr(perms, "manage_roles", False) or not getattr(perms, "view_channel", False):
+            return False
+        if clear or not updates or len(updates) != 1:
+            return False
+        flag, value = next(iter(updates.items()))
+        return flag in {"view_channel", "read_messages"} and value is True
+
     async def tool_set_channel_permissions(self, args: dict[str, Any]) -> dict[str, Any]:
         self._require_writes_enabled()
 
@@ -1962,6 +1985,7 @@ class PiBridgeController:
             raise ToolPermissionError(
                 f"Missing Discord Manage Roles permission to edit overwrites in channel {channel_id}."
             )
+        updates = None if clear else _validate_permission_flags(args.get("permissions"), allow_none=True)
 
         guild = channel.guild
         target: discord.Role | discord.Member
@@ -1996,7 +2020,15 @@ class PiBridgeController:
                         if isinstance(bot_top, discord.Role) and isinstance(member_top, discord.Role)
                         else getattr(bot_top, "position", 0) <= getattr(member_top, "position", 0)
                     )
-                    if at_or_above:
+                    if at_or_above and not self._is_allowed_self_view_channel_grant(
+                        target_type=target_type,
+                        member=member,
+                        me=me,
+                        channel=channel,
+                        perms=perms,
+                        clear=clear,
+                        updates=updates,
+                    ):
                         raise ToolPermissionError(
                             f"Cannot edit overwrites for member {target_id} because their highest role is at or above the bot's highest role."
                         )
@@ -2013,7 +2045,7 @@ class PiBridgeController:
                     "ok": True,
                 }
 
-            updates = _validate_permission_flags(args.get("permissions"), allow_none=True)
+            assert updates is not None
             if not getattr(perms, "administrator", False):
                 for flag, val in updates.items():
                     if val is True and not getattr(perms, flag, False):
