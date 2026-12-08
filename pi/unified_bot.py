@@ -33,11 +33,14 @@ from pi.profiles import (
 from pi.pak import settings as pak_settings
 from pi.pak.coc_service import CocService
 from pi.pak.commands.average import build_average_command
+from pi.pak.commands.giveaway import build_giveaway_command
 from pi.pak.commands.roster import build_roster_command
 from pi.pak.commands.weights import build_weights_command
 from pi.pak.config import AppConfig as PakAppConfig
 from pi.pak.database import Database
 from pi.pak.fwastats import FwaStatsClient
+from pi.pak.giveaway_service import GiveawayJoinButton, GiveawayLeaveButton, GiveawayService
+from pi.pak.giveaway_store import GiveawayStore
 from pi.pak.roster_watcher import RosterWatcherService
 from pi.macrion.bot import REQUIRED_PERMISSIONS as MACRION_REQUIRED_PERMISSIONS, membership_embed
 from pi.bridge.config import PiBridgeConfig
@@ -149,6 +152,7 @@ class UnifiedConfig:
     pi_enabled: bool
     pak_management_guild_id: int | None = None
     pak_clans: tuple[PakClanProfile, ...] = ()
+    owner_user_ids: frozenset[int] = frozenset({1230848174218940416})
     test_mode: bool = False
     coc_key_name: str = pak_settings.DEFAULT_COC_KEY_NAME
 
@@ -279,6 +283,7 @@ class UnifiedConfig:
             macrion_enabled=macrion_enabled,
             macrion_targets=macrion_targets,
             pi_enabled=pi_enabled,
+            owner_user_ids=profile.pi.owner_user_ids,
             test_mode=test_mode,
             coc_key_name=coc_key_name,
         )
@@ -342,6 +347,9 @@ class UnifiedDiscordBot(commands.Bot):
         self.coc_service: CocService | None = None
         self.roster_watcher: RosterWatcherService | None = None
         self.roster_watcher_task: asyncio.Task[None] | None = None
+        self.giveaway_store: GiveawayStore | None = None
+        self.giveaway_service: GiveawayService | None = None
+        self.giveaway_task: asyncio.Task[None] | None = None
         if config.pak_enabled:
             assert config.database_url is not None
             assert config.pak_guilds
@@ -371,6 +379,8 @@ class UnifiedDiscordBot(commands.Bot):
                 send_alert=self._send_roster_alert,
                 interval_seconds=watch_interval,
             )
+            self.giveaway_store = GiveawayStore(self.db)
+            self.giveaway_service = GiveawayService(self, self.giveaway_store)
         else:
             self._pak_guilds_by_id = {}
 
@@ -414,6 +424,11 @@ class UnifiedDiscordBot(commands.Bot):
 
     def get_pak_clans(self) -> tuple[PakClanProfile, ...]:
         return self.config.pak_clans
+
+    def get_owner_user_ids(self) -> frozenset[int]:
+        if self.pi_config is not None and self.pi_config.owner_user_ids:
+            return self.config.owner_user_ids | self.pi_config.owner_user_ids
+        return self.config.owner_user_ids
 
     async def _send_roster_alert(self, channel_id: int, content: str) -> None:
         channel = self.get_channel(channel_id)
@@ -487,13 +502,17 @@ class UnifiedDiscordBot(commands.Bot):
                 if report.has_conflicts:
                     for conflict in report.conflicts:
                         LOGGER.error("Roster migration conflict: %s", conflict.reason)
+            self.add_dynamic_items(GiveawayJoinButton, GiveawayLeaveButton)
             self.tree.add_command(build_weights_command())
             self.tree.add_command(build_average_command())
             self.tree.add_command(build_roster_command())
+            giveaway_guild_id = self.get_pak_management_guild_id()
             verified_per_guild: list[set[str]] = []
             for pak_guild in self.config.pak_guilds:
                 guild_obj = discord.Object(id=pak_guild.guild_id)
                 self.tree.copy_global_to(guild=guild_obj)
+                if giveaway_guild_id is not None and pak_guild.guild_id == giveaway_guild_id:
+                    self.tree.add_command(build_giveaway_command(), guild=guild_obj, override=True)
                 synced = await self.tree.sync(guild=guild_obj)
                 synced_names = {
                     cmd.name
@@ -524,6 +543,13 @@ class UnifiedDiscordBot(commands.Bot):
             self.roster_watcher_task = asyncio.create_task(
                 self.roster_watcher.run_forever(),
                 name="pak-roster-watcher",
+            )
+        if self.config.pak_enabled and self.giveaway_service is not None and (
+            self.giveaway_task is None or self.giveaway_task.done()
+        ):
+            self.giveaway_task = asyncio.create_task(
+                self.giveaway_service.run_forever(),
+                name="pak-giveaways",
             )
 
         if self.config.macrion_enabled:
@@ -596,6 +622,13 @@ class UnifiedDiscordBot(commands.Bot):
             except asyncio.CancelledError:
                 pass
             self.roster_watcher_task = None
+        if self.giveaway_task is not None:
+            self.giveaway_task.cancel()
+            try:
+                await self.giveaway_task
+            except asyncio.CancelledError:
+                pass
+            self.giveaway_task = None
         if self.pi_webhook_client is not None:
             await self.pi_webhook_client.close()
         if self.pi_store is not None:
