@@ -722,6 +722,14 @@ class RosterVisibilityAndCommandTests(unittest.IsolatedAsyncioTestCase):
         await roster_cmd.callback(denied_add, add="#P01")
         self.assertTrue(denied_add.response.send_message.call_args.kwargs["ephemeral"])
 
+        bot.get_owner_user_ids = lambda: frozenset({3})
+        owner_settings = make_interaction(SimpleNamespace(id=3))
+        await roster_cmd.callback(owner_settings, settings=True)
+        owner_settings.response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+        owner_view = owner_settings.followup.send.call_args.kwargs["view"]
+        self.assertTrue(owner_view.can_interact(owner_settings))
+        self.assertFalse(owner_view.can_interact(denied_settings))
+
         # 4. Officer opens /roster settings:True (private panel)
         settings_inter = make_interaction(officer)
         await roster_cmd.callback(settings_inter, settings=True)

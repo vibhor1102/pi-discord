@@ -193,6 +193,7 @@ class WeightsPaginatorTests(unittest.IsolatedAsyncioTestCase):
 
         # Other user cannot flip page
         other_inter = SimpleNamespace(
+            client=SimpleNamespace(),
             user=SimpleNamespace(id=222),
             response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
         )
@@ -212,6 +213,15 @@ class WeightsPaginatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("26. ", page2.description or "")
         self.assertIn("49.~ 165k | TH17 | Dep1", page2.description or "")
         self.assertEqual(page2.footer.text, "~ = from the previous war")
+
+        owner_inter = SimpleNamespace(
+            client=SimpleNamespace(get_owner_user_ids=lambda: frozenset({333})),
+            user=SimpleNamespace(id=333),
+            response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+        )
+        await view50.prev_button.callback(owner_inter)
+        owner_inter.response.edit_message.assert_awaited_once()
+        self.assertEqual(view50.page, 0)
 
 
 if __name__ == "__main__":

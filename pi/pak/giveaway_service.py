@@ -8,7 +8,7 @@ from typing import Any
 
 import discord
 
-from .commands import get_authoritative_guild_id, is_management_guild
+from .commands import get_authoritative_guild_id, is_bot_owner, is_management_guild
 from .giveaway_store import DrawResult, GiveawayRecord, GiveawayStore, RedrawResult
 
 LOGGER = logging.getLogger(__name__)
@@ -259,7 +259,7 @@ class GiveawayJoinButton(
             )
             return
 
-        if giveaway.required_role_id is not None:
+        if giveaway.required_role_id is not None and not is_bot_owner(bot, interaction.user):
             has_role = await resolve_member_has_role(interaction, giveaway.required_role_id)
             if not has_role:
                 await interaction.response.send_message(

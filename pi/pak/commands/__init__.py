@@ -7,7 +7,7 @@ from typing import Any
 import discord
 from discord import app_commands
 
-from pi.profiles import PakClanProfile, PRODUCTION_PAK_CLANS
+from pi.profiles import PakClanProfile, PRODUCTION_PAK_CLANS, PRODUCTION_PROFILE
 
 from ..config import DEFAULT_CLAN_NAME, DEFAULT_CLAN_TAG
 from ..fwastats import normalize_tag
@@ -28,6 +28,25 @@ class ClanResolution:
     ambiguous: bool = False
     clans: tuple[PakClanProfile, ...] = ()
     error_message: str | None = None
+
+
+def get_owner_user_ids(bot: Any) -> frozenset[int]:
+    """Return configured owner user IDs (always includes profile owner even if Pi is disabled)."""
+    getter = getattr(bot, "get_owner_user_ids", None)
+    if callable(getter):
+        return frozenset(getter() or ())
+    cfg_owners = getattr(getattr(bot, "config", None), "owner_user_ids", None)
+    if cfg_owners:
+        return frozenset(cfg_owners)
+    pi_owners = getattr(getattr(bot, "pi_config", None), "owner_user_ids", None)
+    if pi_owners:
+        return frozenset(pi_owners)
+    return PRODUCTION_PROFILE.pi.owner_user_ids
+
+
+def is_bot_owner(bot: Any, user: Any) -> bool:
+    user_id = getattr(user, "id", None)
+    return isinstance(user_id, int) and user_id in get_owner_user_ids(bot)
 
 
 def resolve_guild_clan_config(bot: Any, guild_id: int | None) -> tuple[bool, str, str]:
@@ -186,7 +205,7 @@ class ClanSelectView(discord.ui.View):
         self, clan: PakClanProfile
     ) -> Callable[[discord.Interaction], Awaitable[None]]:
         async def _cb(interaction: discord.Interaction) -> None:
-            if interaction.user.id != self.author_id:
+            if interaction.user.id != self.author_id and not is_bot_owner(interaction.client, interaction.user):
                 await interaction.response.send_message(
                     "Only the person who ran this command can select the clan.",
                     ephemeral=True,

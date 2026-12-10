@@ -1462,7 +1462,7 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
         )
         self.assertEqual(len(self.received_webhooks), 2)
 
-        # Mute rule overrides allow rule AND owner default
+        # Mute rule overrides allow rule for a non-owner
         await self.client.post(
             "/mcp",
             headers=self._auth_headers(),
@@ -2028,11 +2028,27 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
             runtime = await maybe_attach_cohosted_bridge(app)
             self.assertIsNone(runtime)
 
-    async def test_owner_cooldown_bypass_channel_cap_and_typing_pulse(self) -> None:
-        owner_id = 1230848174218940416
+    async def test_owner_bypasses_mutes_and_cooldown_with_channel_cap_and_typing_pulse(self) -> None:
+        owner_id = 999
         self.bot.config = replace(self.config, owner_user_ids=frozenset({owner_id}))
         self.mcp_server.config = self.bot.config
         self.webhook_client.allow_insecure_local = True
+        await self.store.upsert_inbound_rule(
+            InboundEventRule(
+                rule_id="mute-owner-mention",
+                mode="mute",
+                channel_id=None,
+                author_id=str(owner_id),
+                event_type="mention",
+            )
+        )
+        await self.store.set_mute_rule(
+            MuteRule(
+                scope_key=f"user:{owner_id}",
+                user_id=str(owner_id),
+                muted_until=utc_now() + timedelta(minutes=5),
+            )
+        )
 
         received_events: list[dict[str, Any]] = []
         hook_status = 200
@@ -2074,6 +2090,7 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
             channel.permissions_for = MagicMock(
                 return_value=discord.Permissions(view_channel=True, read_message_history=True)
             )
+            channel.fetch_message = AsyncMock(return_value=SimpleNamespace(author=self.bot.user))
             typing_calls = 0
 
             class _TypingCtx:
@@ -2087,7 +2104,7 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
 
             channel.typing = MagicMock(side_effect=lambda: _TypingCtx())
 
-            # Owner bypasses 30s sender cooldown -> 6 mentions succeed, 7th hits 6/min channel cap
+            # One reply and five mentions are delivered before the channel cap.
             for idx in range(7):
                 msg = SimpleNamespace(
                     id=5000 + idx,
@@ -2095,15 +2112,16 @@ class PiBridgeIntegrationTests(AioHTTPTestCase):
                     guild=guild,
                     author=SimpleNamespace(id=owner_id, bot=False, __str__=lambda s: "vibhor"),
                     webhook_id=None,
-                    mentions=[self.bot.user],
-                    reference=None,
-                    content=f"<@777> ping {idx}",
+                    mentions=[self.bot.user] if idx else [],
+                    reference=None if idx else SimpleNamespace(message_id=4999, resolved=None),
+                    content=f"<@777> ping {idx}" if idx else "reply without a ping",
                     attachments=[],
                     jump_url=f"https://discord.com/channels/111/222/{5000 + idx}",
                 )
                 await self.bot.on_message(msg)
 
             self.assertEqual(len(received_events), 6)
+            self.assertEqual(received_events[0]["data"]["trigger_type"], "reply")
             self.assertEqual(typing_calls, 6)
 
             # Non-2xx delivery does not trigger typing pulse

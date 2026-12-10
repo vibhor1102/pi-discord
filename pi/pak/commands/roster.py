@@ -20,6 +20,7 @@ from . import (
     PAK_CLAN_CHOICES,
     get_authoritative_guild_id,
     get_pak_clans_for_bot,
+    is_bot_owner,
     is_management_guild,
     resolve_clan_target,
     resolve_guild_clan_config,
@@ -52,10 +53,12 @@ class PlayerCandidate:
     name: str | None
 
 
-def is_clan_officer(user: Any, guild: Any) -> bool:
-    """Fail-closed officer check: requires a guild Member with Manage Server or Administrator."""
+def is_clan_officer(user: Any, guild: Any, *, bot: Any = None) -> bool:
+    """Allow bot owners, administrators, and members with Manage Server in guilds."""
     if guild is None or user is None:
         return False
+    if is_bot_owner(bot, user):
+        return True
     perms = getattr(user, "guild_permissions", None)
     if perms is None:
         return False
@@ -411,7 +414,7 @@ class RosterManageView(discord.ui.View):
 
     def can_interact(self, interaction: discord.Interaction) -> bool:
         return interaction.guild_id == self.guild_id and is_clan_officer(
-            interaction.user, interaction.guild
+            interaction.user, interaction.guild, bot=self.bot
         )
 
     def rebuild_components(self) -> None:
@@ -723,7 +726,7 @@ class RosterSettingsView(discord.ui.View):
 
     def can_interact(self, interaction: discord.Interaction) -> bool:
         return interaction.guild_id == self.guild_id and is_clan_officer(
-            interaction.user, interaction.guild
+            interaction.user, interaction.guild, bot=self.bot
         )
 
     def rebuild_components(self) -> None:
@@ -940,7 +943,7 @@ async def _resolve_autocomplete_context(
     if (
         interaction.guild_id is None
         or not is_management_guild(bot, interaction.guild_id)
-        or not is_clan_officer(interaction.user, interaction.guild)
+        or not is_clan_officer(interaction.user, interaction.guild, bot=bot)
     ):
         return None
     if not bot.db.connected:
@@ -1108,7 +1111,7 @@ def build_roster_command() -> app_commands.Command:
                     ephemeral=True,
                 )
                 return
-            if not is_clan_officer(interaction.user, interaction.guild):
+            if not is_clan_officer(interaction.user, interaction.guild, bot=bot):
                 await interaction.response.send_message(
                     "Manage Server permission required.",
                     ephemeral=True,
@@ -1155,7 +1158,7 @@ def build_roster_command() -> app_commands.Command:
                     ephemeral=True,
                 )
                 return
-            if not is_clan_officer(interaction.user, interaction.guild):
+            if not is_clan_officer(interaction.user, interaction.guild, bot=bot):
                 await interaction.response.send_message(
                     "Manage Server permission required.",
                     ephemeral=True,
@@ -1258,7 +1261,7 @@ def build_roster_command() -> app_commands.Command:
                     ephemeral=True,
                 )
                 return
-            if not is_clan_officer(interaction.user, interaction.guild):
+            if not is_clan_officer(interaction.user, interaction.guild, bot=bot):
                 await interaction.response.send_message(
                     "Manage Server permission required.",
                     ephemeral=True,

@@ -510,7 +510,8 @@ class PiMcpServer:
         is_dm: bool,
     ) -> int:
         """Deliver matching Discord event to all active subscribed webhooks."""
-        if await self.store.is_muted(author_id, guild_id=guild_id, channel_id=channel_id):
+        is_owner = author_id in {str(owner_id) for owner_id in self.config.owner_user_ids}
+        if not is_owner and await self.store.is_muted(author_id, guild_id=guild_id, channel_id=channel_id):
             LOGGER.debug("Skipping muted sender %s in channel %s", author_id, channel_id)
             return 0
 
@@ -518,12 +519,11 @@ class PiMcpServer:
             LOGGER.debug("Skipping rate-limited sender %s", author_id)
             return 0
 
-        bypass_cooldown = author_id == "1230848174218940416"
         allowed_dispatch, suppress_reason = await self.store.check_and_record_dispatch(
             author_id,
             channel_id,
             is_dm=is_dm,
-            bypass_sender_cooldown=bypass_cooldown,
+            bypass_sender_cooldown=is_owner,
         )
         if not allowed_dispatch:
             LOGGER.debug("Debounced/throttled event (%s) for sender %s in channel %s", suppress_reason, author_id, channel_id)

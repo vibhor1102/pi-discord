@@ -6,8 +6,6 @@ from typing import TYPE_CHECKING, Any
 import discord
 from discord import app_commands
 
-from pi.profiles import PRODUCTION_PROFILE
-
 from ..giveaway_service import (
     MAX_GIVEAWAY_WINNERS,
     MAX_PRIZE_LENGTH,
@@ -17,7 +15,7 @@ from ..giveaway_service import (
     parse_duration,
 )
 from ..giveaway_store import GiveawayRecord, GiveawayStore, GiveawayWinner, RedrawResult
-from . import is_management_guild
+from . import is_bot_owner, is_management_guild
 
 if TYPE_CHECKING:
     pass
@@ -26,26 +24,12 @@ _MESSAGE_LINK_RE = re.compile(r"/channels/\d+/\d+/(\d+)/?$")
 _USER_MENTION_RE = re.compile(r"^<@!?(\d+)>$")
 
 
-def get_owner_user_ids(bot: Any) -> frozenset[int]:
-    """Return configured owner user IDs (always includes profile owner even if Pi is disabled)."""
-    getter = getattr(bot, "get_owner_user_ids", None)
-    if callable(getter):
-        return frozenset(getter() or ())
-    cfg_owners = getattr(getattr(bot, "config", None), "owner_user_ids", None)
-    if cfg_owners:
-        return frozenset(cfg_owners)
-    pi_owners = getattr(getattr(bot, "pi_config", None), "owner_user_ids", None)
-    if pi_owners:
-        return frozenset(pi_owners)
-    return PRODUCTION_PROFILE.pi.owner_user_ids
-
-
 def is_giveaway_organizer(bot: Any, user: Any, guild: Any) -> bool:
     """Allow configured owner, guild owner, or trusted organizer perms (Administrator, Manage Server, Manage Events)."""
     if user is None or guild is None:
         return False
     user_id = getattr(user, "id", None)
-    if isinstance(user_id, int) and user_id in get_owner_user_ids(bot):
+    if is_bot_owner(bot, user):
         return True
     if isinstance(user_id, int) and getattr(guild, "owner_id", None) == user_id:
         return True
@@ -168,7 +152,7 @@ class RedrawWinnerSelectView(discord.ui.View):
         self.add_item(RedrawWinnerSelect(self, options))
 
     async def on_pick(self, interaction: discord.Interaction, picked_user_id: int) -> None:
-        if interaction.user.id != self.author_id:
+        if interaction.user.id != self.author_id and not is_bot_owner(interaction.client, interaction.user):
             await interaction.response.send_message(
                 "Only the person who ran `/giveaway redraw` can choose a winner.",
                 ephemeral=True,

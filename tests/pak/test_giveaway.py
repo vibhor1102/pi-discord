@@ -602,6 +602,11 @@ class GiveawayCoreBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<@&8888>", join_no_role.response.send_message.call_args.args[0])
         self.assertEqual(store.entries[1], set())
 
+        owner_join = _make_interaction(bot, guild_id=mgmt_gid, user=vibhor, channel=channel)
+        await restored_btn.callback(owner_join)
+        self.assertEqual(store.entries[1], {vibhor.id})
+        await store.leave_giveaway(1, mgmt_gid, vibhor.id)
+
         # Has required role -> joined with private confirmation
         eligible_1 = _make_user(202, role_ids=(8888,))
         join_ok = _make_interaction(bot, guild_id=mgmt_gid, user=eligible_1, channel=channel)

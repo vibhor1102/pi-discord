@@ -2843,11 +2843,12 @@ class PiBridgeController:
             return
 
         is_dm = isinstance(message.channel, discord.DMChannel)
+        is_owner = message.author.id in self.config.owner_user_ids
         trigger_type: str | None = None
 
         if is_dm:
             self._dm_channels_by_user[message.author.id] = message.channel.id
-            if not self.config.allow_owner_dms or message.author.id not in self.config.owner_user_ids:
+            if not self.config.allow_owner_dms or not is_owner:
                 return
             await self.mcp_server.store.record_verified_owner_dm(
                 str(message.author.id),
@@ -2861,7 +2862,6 @@ class PiBridgeController:
                 return
             ch_id = str(message.channel.id)
             auth_id = str(message.author.id)
-            is_owner = message.author.id in self.config.owner_user_ids
             rules = await self.mcp_server.store.list_inbound_rules()
 
             detected_type: str | None = None
@@ -2870,7 +2870,7 @@ class PiBridgeController:
             elif (
                 message.reference is not None
                 and message.reference.message_id is not None
-                and any(r.event_type in {"reply", "*"} for r in rules)
+                and (is_owner or any(r.event_type in {"reply", "*"} for r in rules))
                 and await self._is_reply_to_bot(message)
             ):
                 detected_type = "reply"
@@ -2879,26 +2879,17 @@ class PiBridgeController:
             else:
                 return
 
-            # Mute rules take precedence over allow rules and owner default.
-            for rule in rules:
-                if rule.mode != "mute":
-                    continue
-                if rule.channel_id is not None and rule.channel_id != ch_id:
-                    continue
-                if rule.author_id is not None and rule.author_id != auth_id:
-                    continue
-                if rule.event_type in {"*", detected_type}:
-                    return
-
-            owner_default = is_owner and detected_type == "mention"
-            rule_allowed = any(
-                rule.mode == "allow"
-                and (rule.channel_id is None or rule.channel_id == ch_id)
+            matching_modes = {
+                rule.mode
+                for rule in rules
+                if (rule.channel_id is None or rule.channel_id == ch_id)
                 and (rule.author_id is None or rule.author_id == auth_id)
                 and rule.event_type in {"*", detected_type}
-                for rule in rules
-            )
-            if not (owner_default or rule_allowed):
+            }
+            if not is_owner and "mute" in matching_modes:
+                return
+            owner_addressed_bot = is_owner and detected_type in {"mention", "reply"}
+            if not owner_addressed_bot and "allow" not in matching_modes:
                 return
             trigger_type = detected_type
 

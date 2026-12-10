@@ -13,6 +13,7 @@ from ..config import DEFAULT_CLAN_NAME, DEFAULT_CLAN_TAG
 from . import (
     ClanSelectView,
     PAK_CLAN_CHOICES,
+    is_bot_owner,
     resolve_clan_target,
     resolve_guild_clan_config,
 )
@@ -274,7 +275,7 @@ class WeightsPaginatorView(discord.ui.View):
 
     @discord.ui.button(label="◀ Prev", style=discord.ButtonStyle.secondary)
     async def prev_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        if interaction.user.id != self.author_id:
+        if interaction.user.id != self.author_id and not is_bot_owner(interaction.client, interaction.user):
             await interaction.response.send_message(
                 "Only the person who ran `/weights` can change pages.",
                 ephemeral=True,
@@ -286,7 +287,7 @@ class WeightsPaginatorView(discord.ui.View):
 
     @discord.ui.button(label="Next ▶", style=discord.ButtonStyle.secondary)
     async def next_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
-        if interaction.user.id != self.author_id:
+        if interaction.user.id != self.author_id and not is_bot_owner(interaction.client, interaction.user):
             await interaction.response.send_message(
                 "Only the person who ran `/weights` can change pages.",
                 ephemeral=True,
