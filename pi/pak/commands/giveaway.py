@@ -12,6 +12,7 @@ from ..giveaway_service import (
     GiveawayJoinView,
     GiveawayService,
     build_active_giveaway_embed,
+    format_required_roles,
     parse_duration,
 )
 from ..giveaway_store import GiveawayRecord, GiveawayStore, GiveawayWinner, RedrawResult
@@ -267,7 +268,9 @@ def build_giveaway_command() -> app_commands.Group:
         duration="Duration (e.g. 3d, 12h, 30m, 1d12h)",
         winners="Number of winners (default 1)",
         donor="Optional donor to credit",
-        required_role="Optional existing role required to join",
+        required_role="Optional role required to join (if multiple roles are set, any one qualifies)",
+        required_role_2="Optional 2nd allowed role (any selected role qualifies)",
+        required_role_3="Optional 3rd allowed role (any selected role qualifies)",
     )
     async def giveaway_start_command(
         interaction: discord.Interaction,
@@ -276,6 +279,8 @@ def build_giveaway_command() -> app_commands.Group:
         winners: app_commands.Range[int, 1, MAX_GIVEAWAY_WINNERS] = 1,
         donor: discord.User | None = None,
         required_role: discord.Role | None = None,
+        required_role_2: discord.Role | None = None,
+        required_role_3: discord.Role | None = None,
     ) -> None:
         guild_id = getattr(interaction, "guild_id", None)
         if guild_id is None:
@@ -321,18 +326,26 @@ def build_giveaway_command() -> app_commands.Group:
             )
             return
 
-        required_role_id: int | None = None
-        if required_role is not None:
-            role_guild = getattr(required_role, "guild", None)
+        required_role_ids_list: list[int] = []
+        seen_role_ids: set[int] = set()
+        for role in (required_role, required_role_2, required_role_3):
+            if role is None:
+                continue
+            role_guild = getattr(role, "guild", None)
             if role_guild is not None and getattr(role_guild, "id", None) != guild_id:
                 await interaction.response.send_message(
-                    "Required role must belong to this server.",
+                    "Required roles must belong to this server.",
                     ephemeral=True,
                 )
                 return
-            is_default = getattr(required_role, "is_default", None)
-            if not ((callable(is_default) and is_default()) or required_role.id == guild_id):
-                required_role_id = required_role.id
+            is_default = getattr(role, "is_default", None)
+            if (callable(is_default) and is_default()) or role.id == guild_id:
+                continue
+            if role.id not in seen_role_ids:
+                seen_role_ids.add(role.id)
+                required_role_ids_list.append(role.id)
+        required_role_ids = tuple(required_role_ids_list)
+        required_role_id: int | None = required_role_ids[0] if required_role_ids else None
 
         store: GiveawayStore | None = getattr(bot, "giveaway_store", None)
         service: GiveawayService | None = getattr(bot, "giveaway_service", None)
@@ -359,6 +372,7 @@ def build_giveaway_command() -> app_commands.Group:
             winner_count=int(winners),
             donor_user_id=donor.id if donor is not None else None,
             required_role_id=required_role_id,
+            required_role_ids=required_role_ids,
         )
 
         embed = build_active_giveaway_embed(giveaway)
@@ -379,8 +393,13 @@ def build_giveaway_command() -> app_commands.Group:
 
         await store.set_giveaway_message_id(giveaway.id, sent_msg.id)
         service.notify()
+        confirm = f"Started giveaway **#{giveaway.id}** for **{giveaway.prize}**."
+        if len(required_role_ids) == 1:
+            confirm += f" (Required role: <@&{required_role_ids[0]}>)"
+        elif len(required_role_ids) > 1:
+            confirm += f" (Required roles: {format_required_roles(required_role_ids)})"
         await interaction.followup.send(
-            f"Started giveaway **#{giveaway.id}** for **{giveaway.prize}**.",
+            confirm,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

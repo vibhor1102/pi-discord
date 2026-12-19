@@ -4,12 +4,14 @@ from dataclasses import dataclass
 from datetime import datetime
 import random
 import secrets
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Sequence
 
 import asyncpg
 
 if TYPE_CHECKING:
     from .database import Database
+
+MAX_REQUIRED_ROLES = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +32,7 @@ class GiveawayRecord:
     closed_at: datetime | None
     announced: bool
     created_at: datetime
+    required_role_ids: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,12 +98,40 @@ class RedrawResult:
 
 _GIVEAWAY_COLUMNS = """
     id, guild_id, channel_id, message_id, host_user_id, donor_user_id,
-    required_role_id, prize, winner_count, ends_at, status, closed_at,
-    announced, created_at
+    required_role_id, required_role_ids, prize, winner_count, ends_at, status,
+    closed_at, announced, created_at
 """
 
 
+def normalize_required_role_ids(
+    required_role_ids: Sequence[int] | None = None,
+    *,
+    required_role_id: int | None = None,
+) -> tuple[int, ...]:
+    """Deduplicate, preserve order, and enforce the maximum required-role limit."""
+    deduped: list[int] = []
+    seen: set[int] = set()
+    sources: list[int] = []
+    if required_role_ids:
+        sources.extend(int(rid) for rid in required_role_ids if rid is not None)
+    elif required_role_id is not None:
+        sources.append(int(required_role_id))
+    for rid in sources:
+        if rid not in seen:
+            seen.add(rid)
+            deduped.append(rid)
+    if len(deduped) > MAX_REQUIRED_ROLES:
+        raise ValueError(f"At most {MAX_REQUIRED_ROLES} required roles are supported.")
+    return tuple(deduped)
+
+
 def _row_to_giveaway(row: asyncpg.Record) -> GiveawayRecord:
+    raw_role_ids = row["required_role_ids"] if "required_role_ids" in row else None
+    legacy_role_id = int(row["required_role_id"]) if row["required_role_id"] is not None else None
+    role_ids = normalize_required_role_ids(
+        list(raw_role_ids) if raw_role_ids else None,
+        required_role_id=legacy_role_id,
+    )
     return GiveawayRecord(
         id=int(row["id"]),
         guild_id=int(row["guild_id"]),
@@ -108,7 +139,8 @@ def _row_to_giveaway(row: asyncpg.Record) -> GiveawayRecord:
         message_id=int(row["message_id"]) if row["message_id"] is not None else None,
         host_user_id=int(row["host_user_id"]),
         donor_user_id=int(row["donor_user_id"]) if row["donor_user_id"] is not None else None,
-        required_role_id=int(row["required_role_id"]) if row["required_role_id"] is not None else None,
+        required_role_id=role_ids[0] if role_ids else None,
+        required_role_ids=role_ids,
         prize=str(row["prize"]),
         winner_count=int(row["winner_count"]),
         ends_at=row["ends_at"],
@@ -160,8 +192,14 @@ class GiveawayStore:
         winner_count: int = 1,
         donor_user_id: int | None = None,
         required_role_id: int | None = None,
+        required_role_ids: Sequence[int] | None = None,
         ends_at: datetime | None = None,
     ) -> GiveawayRecord:
+        role_ids = normalize_required_role_ids(
+            required_role_ids,
+            required_role_id=required_role_id,
+        )
+        primary_role_id = role_ids[0] if role_ids else None
         pool = self._require_pool()
         async with pool.acquire() as conn:
             if ends_at is not None:
@@ -169,16 +207,17 @@ class GiveawayStore:
                     f"""
                     INSERT INTO pak_giveaway.giveaways (
                         guild_id, channel_id, host_user_id, donor_user_id,
-                        required_role_id, prize, winner_count, ends_at
+                        required_role_id, required_role_ids, prize, winner_count, ends_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                     RETURNING {_GIVEAWAY_COLUMNS}
                     """,
                     guild_id,
                     channel_id,
                     host_user_id,
                     donor_user_id,
-                    required_role_id,
+                    primary_role_id,
+                    list(role_ids),
                     prize,
                     winner_count,
                     ends_at,
@@ -188,16 +227,17 @@ class GiveawayStore:
                     f"""
                     INSERT INTO pak_giveaway.giveaways (
                         guild_id, channel_id, host_user_id, donor_user_id,
-                        required_role_id, prize, winner_count, ends_at
+                        required_role_id, required_role_ids, prize, winner_count, ends_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, NOW() + make_interval(secs => $8))
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() + make_interval(secs => $9))
                     RETURNING {_GIVEAWAY_COLUMNS}
                     """,
                     guild_id,
                     channel_id,
                     host_user_id,
                     donor_user_id,
-                    required_role_id,
+                    primary_role_id,
+                    list(role_ids),
                     prize,
                     winner_count,
                     float(duration_seconds),

@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import re
 from types import SimpleNamespace
+from typing import Sequence
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,6 +28,9 @@ from pi.pak.giveaway_service import (
     GiveawayLeaveButton,
     GiveawayLeaveView,
     GiveawayService,
+    build_active_giveaway_embed,
+    build_closed_giveaway_embed,
+    format_required_roles,
     parse_duration,
 )
 from pi.pak.giveaway_store import (
@@ -37,6 +41,7 @@ from pi.pak.giveaway_store import (
     JoinAttemptResult,
     LeaveAttemptResult,
     RedrawResult,
+    normalize_required_role_ids,
 )
 from pi.profiles import (
     PRODUCTION_PAK_MANAGEMENT_GUILD_ID,
@@ -70,11 +75,16 @@ class _InMemoryGiveawayStore:
         winner_count: int = 1,
         donor_user_id: int | None = None,
         required_role_id: int | None = None,
+        required_role_ids: Sequence[int] | None = None,
         ends_at: datetime | None = None,
     ) -> GiveawayRecord:
         gid = self._next_gid
         self._next_gid += 1
         now = self.now_fn()
+        role_ids = normalize_required_role_ids(
+            required_role_ids,
+            required_role_id=required_role_id,
+        )
         rec = GiveawayRecord(
             id=gid,
             guild_id=guild_id,
@@ -82,7 +92,8 @@ class _InMemoryGiveawayStore:
             message_id=None,
             host_user_id=host_user_id,
             donor_user_id=donor_user_id,
-            required_role_id=required_role_id,
+            required_role_id=role_ids[0] if role_ids else None,
+            required_role_ids=role_ids,
             prize=prize,
             winner_count=winner_count,
             ends_at=ends_at if ends_at is not None else now + timedelta(seconds=duration_seconds),
@@ -448,6 +459,22 @@ class GiveawayParsingAndMigrationTests(unittest.TestCase):
         self.assertIn("PRIMARY KEY (giveaway_id, user_id)", sql)
         self.assertIn("UNIQUE (giveaway_id, user_id)", sql)
         self.assertIn("uq_pak_giveaway_active_slot", sql)
+
+        sql_004 = Path("pi/pak/migrations/004_giveaway_multiple_roles.sql").read_text(encoding="utf-8")
+        self.assertIn("ADD COLUMN IF NOT EXISTS required_role_ids BIGINT[]", sql_004)
+        self.assertIn("ARRAY[required_role_id]", sql_004)
+        self.assertIn("chk_pak_giveaway_required_role_ids_len", sql_004)
+        self.assertIn("cardinality(required_role_ids) <= 3", sql_004)
+
+    def test_format_and_normalize_required_roles(self) -> None:
+        self.assertEqual(format_required_roles(()), "")
+        self.assertEqual(format_required_roles((1,)), "<@&1>")
+        self.assertEqual(format_required_roles((1, 2)), "<@&1> or <@&2>")
+        self.assertEqual(format_required_roles((1, 2, 3)), "<@&1>, <@&2>, or <@&3>")
+        self.assertEqual(normalize_required_role_ids([1, 2, 1, 3]), (1, 2, 3))
+        self.assertEqual(normalize_required_role_ids(None, required_role_id=9), (9,))
+        with self.assertRaises(ValueError):
+            normalize_required_role_ids([1, 2, 3, 4])
 
 
 class GiveawayScopingAndAuthTests(unittest.IsolatedAsyncioTestCase):
@@ -1053,6 +1080,120 @@ class GiveawayCoreBehaviorTests(unittest.IsolatedAsyncioTestCase):
         leave_after_draw = _make_interaction(bot, guild_id=mgmt_gid, user=u1, channel=channel)
         await restored_leave.callback(leave_after_draw)
         self.assertIn("already ended", leave_after_draw.response.send_message.call_args.args[0].lower())
+
+    async def test_multiple_or_required_roles_validation_ui_and_legacy_fallback(self) -> None:
+        store = _InMemoryGiveawayStore()
+        channel = _make_fake_channel(555007)
+        mgmt_gid = PRODUCTION_PAK_MANAGEMENT_GUILD_ID
+        bot = _make_bot(store, mgmt_gid=mgmt_gid, channel=channel)
+
+        group = build_giveaway_command()
+        start_cmd = group.get_command("start")
+        assert start_cmd is not None
+
+        organizer = _make_user(860, manage_guild=True)
+        r1 = SimpleNamespace(id=101, guild=SimpleNamespace(id=mgmt_gid), is_default=lambda: False)
+        r2 = SimpleNamespace(id=102, guild=SimpleNamespace(id=mgmt_gid), is_default=lambda: False)
+        r3 = SimpleNamespace(id=103, guild=SimpleNamespace(id=mgmt_gid), is_default=lambda: False)
+        everyone = SimpleNamespace(id=mgmt_gid, guild=SimpleNamespace(id=mgmt_gid), is_default=lambda: True)
+        foreign_role = SimpleNamespace(id=999, guild=SimpleNamespace(id=999999), is_default=lambda: False)
+
+        # Foreign role in required_role_2 is rejected
+        bad_inter = _make_interaction(bot, guild_id=mgmt_gid, user=organizer, channel=channel)
+        await start_cmd.callback(  # type: ignore[arg-type]
+            bad_inter,
+            prize="Bad Role Prize",
+            duration="1h",
+            required_role=r1,
+            required_role_2=foreign_role,
+        )
+        self.assertTrue(bad_inter.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertIn("this server", bad_inter.response.send_message.call_args.args[0].lower())
+        self.assertEqual(len(store.giveaways), 0)
+
+        # Start with 2 roles + @everyone (ignored) -> 2 unique roles stored and shown with "or"
+        two_inter = _make_interaction(bot, guild_id=mgmt_gid, user=organizer, channel=channel)
+        await start_cmd.callback(  # type: ignore[arg-type]
+            two_inter,
+            prize="Two Role Prize",
+            duration="1h",
+            required_role=r1,
+            required_role_2=everyone,
+            required_role_3=r2,
+        )
+        self.assertEqual(store.giveaways[1].required_role_ids, (101, 102))
+        self.assertEqual(store.giveaways[1].required_role_id, 101)
+        confirm_2 = two_inter.followup.send.call_args.args[0]
+        self.assertIn("<@&101> or <@&102>", confirm_2)
+        embed_2 = channel.sent_messages[0]["embed"]
+        role_field_2 = next(f for f in embed_2.fields if f.name == "Required Roles (any one)")  # type: ignore[attr-defined]
+        self.assertEqual(role_field_2.value, "<@&101> or <@&102>")
+
+        # Start with 3 roles (also test dedupe when r1 appears twice)
+        dup_inter = _make_interaction(bot, guild_id=mgmt_gid, user=organizer, channel=channel)
+        await start_cmd.callback(  # type: ignore[arg-type]
+            dup_inter,
+            prize="Deduped Role Prize",
+            duration="1h",
+            required_role=r1,
+            required_role_2=r1,
+            required_role_3=r2,
+        )
+        self.assertEqual(store.giveaways[2].required_role_ids, (101, 102))
+
+        three_inter = _make_interaction(bot, guild_id=mgmt_gid, user=organizer, channel=channel)
+        await start_cmd.callback(  # type: ignore[arg-type]
+            three_inter,
+            prize="Three Role Prize",
+            duration="1h",
+            required_role=r1,
+            required_role_2=r2,
+            required_role_3=r3,
+        )
+        g3 = store.giveaways[3]
+        self.assertEqual(g3.required_role_ids, (101, 102, 103))
+        confirm_3 = three_inter.followup.send.call_args.args[0]
+        self.assertIn("<@&101>, <@&102>, or <@&103>", confirm_3)
+        embed_3 = build_active_giveaway_embed(g3)
+        role_field_3 = next(f for f in embed_3.fields if f.name == "Required Roles (any one)")
+        self.assertEqual(role_field_3.value, "<@&101>, <@&102>, or <@&103>")
+
+        # Join check for g3: OR semantics
+        view_3: GiveawayJoinView = channel.sent_messages[2]["view"]  # type: ignore[assignment]
+        join_btn_3 = next(iter(view_3.children))
+        assert isinstance(join_btn_3, GiveawayJoinButton)
+
+        # Missing all 3 roles -> rejected with OR message
+        none_user = _make_user(910, role_ids=(999,))
+        j_none = _make_interaction(bot, guild_id=mgmt_gid, user=none_user, channel=channel)
+        await join_btn_3.callback(j_none)
+        self.assertTrue(j_none.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertEqual(
+            j_none.response.send_message.call_args.args[0],
+            "You need one of these roles to enter this giveaway: <@&101>, <@&102>, or <@&103>.",
+        )
+        self.assertEqual(store.entries[3], set())
+
+        # Holding only role 2 or only role 3 qualifies
+        only_r2 = _make_user(911, role_ids=(102,))
+        only_r3 = _make_user(912, role_ids=(103,))
+        await join_btn_3.callback(_make_interaction(bot, guild_id=mgmt_gid, user=only_r2, channel=channel))
+        await join_btn_3.callback(_make_interaction(bot, guild_id=mgmt_gid, user=only_r3, channel=channel))
+        self.assertEqual(store.entries[3], {911, 912})
+
+        # Closed embed preserves the Required Roles (any one) field
+        store.giveaways[3] = replace(g3, ends_at=datetime.now(timezone.utc) - timedelta(seconds=1))
+        draw_3 = await store.close_and_draw_giveaway(3, rng=random.Random(1))
+        assert draw_3 is not None
+        closed_embed = build_closed_giveaway_embed(draw_3)
+        closed_role_field = next(f for f in closed_embed.fields if f.name == "Required Roles (any one)")
+        self.assertEqual(closed_role_field.value, "<@&101>, <@&102>, or <@&103>")
+
+        # Legacy record with only required_role_id populated still renders single-role label
+        legacy = replace(g3, required_role_id=555, required_role_ids=())
+        legacy_embed = build_active_giveaway_embed(legacy)
+        legacy_field = next(f for f in legacy_embed.fields if f.name == "Required Role")
+        self.assertEqual(legacy_field.value, "<@&555>")
 
 
 if __name__ == "__main__":

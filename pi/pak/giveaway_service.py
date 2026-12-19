@@ -4,12 +4,18 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
 import re
-from typing import Any
+from typing import Any, Sequence
 
 import discord
 
 from .commands import get_authoritative_guild_id, is_bot_owner, is_management_guild
-from .giveaway_store import DrawResult, GiveawayRecord, GiveawayStore, RedrawResult
+from .giveaway_store import (
+    DrawResult,
+    GiveawayRecord,
+    GiveawayStore,
+    RedrawResult,
+    normalize_required_role_ids,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -53,6 +59,40 @@ def _discord_ts(dt: datetime) -> int:
     return int(dt.timestamp())
 
 
+def effective_required_role_ids(giveaway: GiveawayRecord) -> tuple[int, ...]:
+    """Return deduplicated required role IDs, supporting legacy single-role records."""
+    return normalize_required_role_ids(
+        giveaway.required_role_ids,
+        required_role_id=giveaway.required_role_id,
+    )
+
+
+def format_required_roles(role_ids: Sequence[int]) -> str:
+    """Format 1–3 required role mentions in natural OR phrasing."""
+    mentions = [f"<@&{rid}>" for rid in role_ids]
+    if not mentions:
+        return ""
+    if len(mentions) == 1:
+        return mentions[0]
+    if len(mentions) == 2:
+        return f"{mentions[0]} or {mentions[1]}"
+    return f"{', '.join(mentions[:-1])}, or {mentions[-1]}"
+
+
+def _add_required_roles_field(embed: discord.Embed, giveaway: GiveawayRecord) -> None:
+    role_ids = effective_required_role_ids(giveaway)
+    if not role_ids:
+        return
+    if len(role_ids) == 1:
+        embed.add_field(name="Required Role", value=f"<@&{role_ids[0]}>", inline=False)
+    else:
+        embed.add_field(
+            name="Required Roles (any one)",
+            value=format_required_roles(role_ids),
+            inline=False,
+        )
+
+
 def _member_has_role(member: Any, role_id: int) -> bool:
     roles = getattr(member, "roles", None)
     if roles is None:
@@ -60,16 +100,18 @@ def _member_has_role(member: Any, role_id: int) -> bool:
     return any(getattr(role, "id", None) == role_id for role in roles)
 
 
-async def resolve_member_has_role(
+async def resolve_member_has_any_role(
     interaction: discord.Interaction,
-    role_id: int,
+    role_ids: Sequence[int],
 ) -> bool:
-    """Verify guild member role possession, falling back to fetch_member if needed."""
+    """Verify guild member holds at least one required role, falling back to fetch_member if needed."""
+    if not role_ids:
+        return True
     user = getattr(interaction, "user", None)
     if user is None:
         return False
     if hasattr(user, "roles"):
-        return _member_has_role(user, role_id)
+        return any(_member_has_role(user, rid) for rid in role_ids)
 
     guild = getattr(interaction, "guild", None)
     if guild is None:
@@ -83,7 +125,17 @@ async def resolve_member_has_role(
                 member = await fetch_member(user.id)
             except discord.DiscordException:
                 return False
-    return _member_has_role(member, role_id) if member is not None else False
+    if member is None:
+        return False
+    return any(_member_has_role(member, rid) for rid in role_ids)
+
+
+async def resolve_member_has_role(
+    interaction: discord.Interaction,
+    role_id: int,
+) -> bool:
+    """Verify guild member role possession, falling back to fetch_member if needed."""
+    return await resolve_member_has_any_role(interaction, (role_id,))
 
 
 def build_active_giveaway_embed(giveaway: GiveawayRecord) -> discord.Embed:
@@ -99,8 +151,7 @@ def build_active_giveaway_embed(giveaway: GiveawayRecord) -> discord.Embed:
     embed.add_field(name="Host", value=f"<@{giveaway.host_user_id}>", inline=True)
     if giveaway.donor_user_id is not None:
         embed.add_field(name="Donor", value=f"<@{giveaway.donor_user_id}>", inline=True)
-    if giveaway.required_role_id is not None:
-        embed.add_field(name="Required Role", value=f"<@&{giveaway.required_role_id}>", inline=False)
+    _add_required_roles_field(embed, giveaway)
     embed.set_footer(text=f"Giveaway #{giveaway.id} · Click Join below to enter")
     return embed
 
@@ -130,8 +181,7 @@ def build_closed_giveaway_embed(result: DrawResult) -> discord.Embed:
     embed.add_field(name="Host", value=f"<@{giveaway.host_user_id}>", inline=True)
     if giveaway.donor_user_id is not None:
         embed.add_field(name="Donor", value=f"<@{giveaway.donor_user_id}>", inline=True)
-    if giveaway.required_role_id is not None:
-        embed.add_field(name="Required Role", value=f"<@&{giveaway.required_role_id}>", inline=False)
+    _add_required_roles_field(embed, giveaway)
     embed.set_footer(text=f"Giveaway #{giveaway.id} · Ended")
     return embed
 
@@ -259,11 +309,19 @@ class GiveawayJoinButton(
             )
             return
 
-        if giveaway.required_role_id is not None and not is_bot_owner(bot, interaction.user):
-            has_role = await resolve_member_has_role(interaction, giveaway.required_role_id)
+        required_role_ids = effective_required_role_ids(giveaway)
+        if required_role_ids and not is_bot_owner(bot, interaction.user):
+            has_role = await resolve_member_has_any_role(interaction, required_role_ids)
             if not has_role:
+                if len(required_role_ids) == 1:
+                    msg = f"You need the <@&{required_role_ids[0]}> role to enter this giveaway."
+                else:
+                    msg = (
+                        "You need one of these roles to enter this giveaway: "
+                        f"{format_required_roles(required_role_ids)}."
+                    )
                 await interaction.response.send_message(
-                    f"You need the <@&{giveaway.required_role_id}> role to enter this giveaway.",
+                    msg,
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
