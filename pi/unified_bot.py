@@ -43,6 +43,7 @@ from pi.pak.giveaway_service import GiveawayJoinButton, GiveawayLeaveButton, Giv
 from pi.pak.giveaway_store import GiveawayStore
 from pi.pak.roster_watcher import RosterWatcherService
 from pi.macrion.bot import REQUIRED_PERMISSIONS as MACRION_REQUIRED_PERMISSIONS, membership_embed
+from pi.bridge.coc_tools import register_coc_tools
 from pi.bridge.config import PiBridgeConfig
 from pi.bridge.discord_client import PiBridgeController
 from pi.bridge.mcp_server import PiMcpServer
@@ -413,6 +414,24 @@ class UnifiedDiscordBot(commands.Bot):
                 discord_ready_fn=lambda: self.bot_ready,
             )
             self.pi_controller = PiBridgeController(self, pi_config, self.pi_mcp_server)
+            if self.coc_service is None and (
+                (config.coc_email and config.coc_password) or config.coc_tokens
+            ):
+                self.coc_service = CocService(
+                    PakAppConfig(
+                        discord_token=config.discord_token,
+                        coc_email=config.coc_email,
+                        coc_password=config.coc_password,
+                        coc_tokens=config.coc_tokens,
+                        port=config.port,
+                        coc_key_names=config.coc_key_name,
+                    )
+                )
+            register_coc_tools(
+                self.pi_mcp_server,
+                coc_service=self.coc_service,
+                get_default_clans=self.get_pak_clans,
+            )
 
     def get_pak_guild_profile(self, guild_id: int) -> PakGuildProfile | None:
         return self._pak_guilds_by_id.get(guild_id)
